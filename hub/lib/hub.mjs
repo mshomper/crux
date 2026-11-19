@@ -353,6 +353,8 @@ export class Hub {
         const a = p.agents.get(ev.agent);
         for (const k of ['model', 'effort']) if (k in ev) a[k] = ev[k] || null;
         if ('agentType' in ev) a.type = ev.agentType || null;
+      } else if (ev.type === 'agent_goal' && p.agents.has(ev.agent)) {
+        p.agents.get(ev.agent).goal = ev.goal;
       } else if (ev.type === 'agent_retired' && p.agents.has(ev.agent)) {
         p.agents.get(ev.agent).state = 'retired';
       } else if (ev.type === 'agent_busy' && p.agents.has(ev.agent)) {
@@ -478,6 +480,28 @@ export class Hub {
     // The orchestrator's changes (set_agent_settings) are logged in its own thread too, for you to see in one place.
     if (by !== 'you' && a.thread !== 'orchestrator') this.notice(p, 'orchestrator', line);
     return { changed: true, settings: this.describeSettings(a), when };
+  }
+
+  // The orchestrator changes a worker's one-line goal (it widened or narrowed the scope). The permission check and the
+  // orchestrator's permission messages read agent.goal each time, so they use the new line from the next request on.
+  // Logged in the worker's thread and in the orchestrator's; kept across restarts by the agent_goal event.
+  setWorkerGoal(p, name, goal, by = 'orchestrator', reason = '') {
+    goal = String(goal || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    reason = String(reason || '').trim().slice(0, 200);
+    const a = p.agents.get(name);
+    if (!a || a.role !== 'worker') throw new Error(`No worker called ${name}`);
+    if (a.state === 'retired') throw new Error(`${name} has retired.`);
+    if (a.expedition) throw new Error(`${name} belongs to expedition ${a.expedition}: its goal is set by its Lead.`);
+    if (!goal) throw new Error('Give the new goal as one plain line.');
+    if (!reason) throw new Error('Give a one-line reason (for example "now building the fix, not only diagnosing").');
+    if (goal === (a.goal || '')) return { changed: false, goal };
+    const old = a.goal || '(none)';
+    a.goal = goal;
+    p.log.append('agent_goal', { agent: a.name, thread: a.thread, by, goal, was: old, reason });
+    const line = `${by} changed ${a.name}'s goal from "${old}" to "${goal}". Reason: ${reason}`;
+    this.notice(p, a.thread, line);
+    if (a.thread !== 'orchestrator') this.notice(p, 'orchestrator', line);
+    return { changed: true, goal };
   }
 
   ensureOrchestrator(p) {
@@ -1505,10 +1529,11 @@ export class Hub {
     }
     if (res.answer === 'deny') {
       this.logAnswer(a, id, 'deny', reason, CHECK_NAME, extra);
-      this.noteCheck(p, 'denied', a, reason);
+      this.noteCheck(p, 'denied', a, reason, id);
       return a.finish({ behavior: 'deny', message: `The permission check declined: ${reason}` }, `denied by ${CHECK_NAME}`);
     }
-    this.noteCheck(p, 'sent to you', a, reason);   // escalate: a card for you, as when the orchestrator escalates
+    // Escalate: a card for you. The orchestrator gets no note for it: a note has no request id, so it could not answer it,
+    // and the request is not the orchestrator's to answer (it is already with you). Never a message without an id.
     return this.escalate(id, reason, CHECK_NAME);
   }
 
@@ -1551,14 +1576,15 @@ export class Hub {
     } catch (e) { console.warn('Shadow check failed:', e?.message || e); }
   }
 
-  // The orchestrator hears of the check's denials and escalations at its next turn (it does not wake for them).
-  noteCheck(p, what, a, reason) {
+  // The orchestrator hears of the check's denials at its next turn (it does not wake for them). The note names the request id
+  // and says it is already answered, so it is never mistaken for one to answer.
+  noteCheck(p, what, a, reason, id) {
     if (a.agent.expedition) return;   // an expedition's denials go to the agent that asked and to the log only
     const orch = p.orchestrator();
     if (!orch || (orch.notes?.length || 0) >= 40) return;
     const i = a.input || {};
     const cmd = String(i.command || i.file_path || i.notebook_path || i.url || i.query || JSON.stringify(i)).replace(/\s+/g, ' ').slice(0, 160);
-    orch.noteForNextTurn(`[From the hub] The permission check ${what} ${a.agent.name}'s ${a.toolName} request: ${cmd} (${reason})`);
+    orch.noteForNextTurn(`[From the hub] The permission check ${what} ${a.agent.name}'s ${a.toolName} request ${id}: ${cmd} (${reason}). Already answered; nothing for you to do.`);
   }
 
   // Plan B5: once a week, 10 random allows the check gave go into one line list for you, so a mistake both the check

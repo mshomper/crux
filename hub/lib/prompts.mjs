@@ -90,6 +90,7 @@ Choosing a worker's type, model and effort:
   needs a stronger or lighter setting. The hub logs each change in that agent's thread and in yours.
   Raising a model or effort needs a one-line reason (reason: "tests failed twice at medium"): the hub logs it as a raise.
   A level the model does not accept is lowered by the hub to the highest it does, with a line in the agent's thread.
+- When you change a worker's scope, update its goal with set_worker_goal(name, goal, reason): the permission check judges requests against that line.
 - When the hub tells you the Fable weekly meter is amber, start deep-reviewer instead of advisor at checkpoints.
 `;
 }

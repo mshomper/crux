@@ -224,6 +224,27 @@ test('set_agent_settings: the orchestrator makes the same change as the chip, lo
   await assert.rejects(hub.setAgentSettings(p, 'nobody', { effort: 'low' }, o.name), /No agent called nobody/);
 });
 
+test('set_worker_goal: the orchestrator updates a goal; logged in both threads, kept after a restart, used by the permission message', () => {
+  const { hub, p, make } = setup();
+  const o = hub.ensureOrchestrator(p);
+  const w = hub.startWorker(p, 'w', 'task', o.name, 'Diagnosis only');
+  assert.ok(cruxToolNames(o).includes('mcp__crux__set_worker_goal'), 'in the orchestrator\'s tool list');
+  assert.ok(!cruxToolNames(w).includes('mcp__crux__set_worker_goal'), 'not a worker\'s');
+  assert.match(o.options().systemPrompt.append, /set_worker_goal\(name, goal, reason\)/, 'and in its prompt');
+  assert.throws(() => hub.setWorkerGoal(p, 'w', 'Build the fix', o.name, ''), /one-line reason/);
+  assert.throws(() => hub.setWorkerGoal(p, 'nobody', 'x', o.name, 'why'), /No worker called nobody/);
+  assert.match(hub.permissionMessage(p, o, 'a1', w, 'Bash', { command: 'ls' }, null), /Worker's goal: Diagnosis only/);
+
+  assert.equal(hub.setWorkerGoal(p, 'w', 'Build the fix', o.name, 'scope widened').changed, true);
+  assert.equal(w.goal, 'Build the fix');
+  assert.match(hub.permissionMessage(p, o, 'a2', w, 'Bash', { command: 'ls' }, null), /Worker's goal: Build the fix/);
+  const lines = p.log.ofType('notice').filter(n => /changed w's goal from "Diagnosis only" to "Build the fix"\. Reason: scope widened/.test(n.text));
+  assert.deepEqual(lines.map(n => n.thread).sort(), ['orchestrator', 'w'], 'logged in the worker\'s thread and the orchestrator\'s');
+  assert.equal(hub.setWorkerGoal(p, 'w', 'Build the fix', o.name, 'again').changed, false, 'same goal: no event');
+  assert.equal(p.log.ofType('agent_goal').length, 1);
+  assert.equal(make().project('proj').agents.get('w').goal, 'Build the fix', 'restored from the log');
+});
+
 test('set_agent_settings arguments: only what is given changes; default and none reset', () => {
   assert.deepEqual(settingsChanges({}), {});
   assert.deepEqual(settingsChanges({ model: ' haiku ' }), { model: 'haiku' });

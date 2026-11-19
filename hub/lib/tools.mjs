@@ -201,6 +201,19 @@ export function cruxTools(hub, project, agent) {
           } catch (e) { return out(`Not changed: ${e.message}`); }
         }),
 
+      tool('set_worker_goal', 'Change a worker\'s one-line goal. The permission check reads that line to judge whether a request fits the task, so update it when you widen or narrow the worker\'s scope (for example from "diagnosis only" to "build the fix"). Logged in the worker\'s thread and in yours; used from the next request on.',
+        {
+          name: z.string().describe('The worker\'s name from list_agents.'),
+          goal: z.string().max(120).describe('The new goal: one plain line, under 80 characters.'),
+          reason: z.string().max(200).describe('One plain line why, e.g. "scope widened: build the fix".')
+        },
+        async ({ name, goal, reason }) => {
+          try {
+            const r = hub.setWorkerGoal(project, name.trim(), goal, agent.name, reason);
+            return out(r.changed ? `${name}'s goal is now: ${r.goal}` : `No change: ${name}'s goal is already that.`);
+          } catch (e) { return out(`Not changed: ${e.message}`); }
+        }),
+
       tool('start_worker', t('Start a new worker agent. Give it a short name (letters, digits, dashes), a one-line goal {{who}} sees, and the full task as its briefing. Every worker has an agent type: give one from list_agent_types; if you leave it out the worker is an "implementer" (the default worker). Optionally a model and effort that override the type\'s.'),
         {
           name: z.string().regex(/^[a-z0-9-]+$/i),
@@ -351,7 +364,7 @@ export function cruxToolNames(agent, hub = null, project = null) {
   if (outsideListed(hub, project, agent, 'draft')) names.push('draft_with_outside_model');
   if (outsideImages(hub, project, agent)) names.push('make_image');
   if (agent.predecessor) names.push('ask_predecessor');
-  if (agent.role === 'orchestrator') names.push('list_agents', 'list_agent_types', 'message_agent', 'start_worker', 'set_agent_settings', 'retire_worker', 'handoff_worker', 'answer_permission', 'mark_entry_done', 'draft_expedition');
+  if (agent.role === 'orchestrator') names.push('list_agents', 'list_agent_types', 'message_agent', 'start_worker', 'set_agent_settings', 'set_worker_goal', 'retire_worker', 'handoff_worker', 'answer_permission', 'mark_entry_done', 'draft_expedition');
   if (agent.role === 'orchestrator') names.push('restart_hub', 'reply_to_conductor');   // decisions 47 and 62
   if (agent.expeditionRole === 'lead') names.push('list_agents', 'message_agent', 'retire_worker', 'start_worker', 'expedition_decide', 'expedition_park', 'expedition_close_gate', 'expedition_loop_result', 'expedition_finish', 'expedition_report_ready');   // decision 68 C: scoped to its expedition (hub.leadAgents and the like)
   return names.map(n => `mcp__crux__${n}`);
