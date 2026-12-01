@@ -334,10 +334,10 @@ test('on: deny: the worker sees the reason, and the orchestrator is told at its 
   const line = last(p, 'permission_answer');
   assert.deepEqual([line.answer, line.by], ['deny', CHECK_NAME]);
   assert.equal(sent.length, 0, 'the orchestrator is not woken for it');
-  assert.ok(orch.notes.some(n => /permission check denied builder's Bash request: sed -i s\/a\/b\/ x\.txt \(use Edit instead of sed -i\)/.test(n)), 'a note rides in front of its next message');
+  assert.ok(orch.notes.some(n => /permission check denied builder's Bash request [\w-]+: sed -i s\/a\/b\/ x\.txt \(use Edit instead of sed -i\)\. Already answered/.test(n)), 'a note with the request id rides in front of its next message');
 });
 
-test('on: escalate: a card for you with a phone push, a note for the orchestrator, and you answer it as before', async () => {
+test('on: escalate: a card for you with a phone push, nothing for the orchestrator, and you answer it as before', async () => {
   const { hub, p, orch, w } = setup({ replies: [{ answer: 'escalate', reason: 'would push to main' }] });
   const pending = ask(hub, p, w, 'node scripts/release.mjs');
   const id = last(p, 'approval').approval;
@@ -347,10 +347,19 @@ test('on: escalate: a card for you with a phone push, a note for the orchestrato
   const line = last(p, 'permission_answer');
   assert.deepEqual([line.answer, line.by, line.model], ['escalate', CHECK_NAME, CHECK_MODEL]);
   assert.deepEqual(cardsFor({ ...esc, project: 'proj' }).map(c => c.card), [`approval:${id}`]);
-  assert.ok(orch.notes.some(n => /sent to you/.test(n)));
-  assert.equal(sent.length, 0);
+  // No message at all for it: a note without a request id cannot be answered, and the request is already with you.
+  assert.equal((orch.notes || []).length, 0, 'no id-less note for the orchestrator');
+  assert.equal(sent.length, 0, 'and no request message either');
   hub.answerApproval(id, true);
   assert.equal((await pending).behavior, 'allow');
+});
+
+test('on: a goal the orchestrator updated is the one the check reads', async () => {
+  const { hub, p, orch, w, calls } = setup({ replies: [{ answer: 'allow', reason: 'ok' }] });
+  hub.setWorkerGoal(p, 'builder', 'Build the fix, not only diagnose', orch.name, 'scope widened');
+  await ask(hub, p, w, 'npm run build');
+  assert.match(calls[0].user, /Worker's goal: Build the fix, not only diagnose/);
+  assert.doesNotMatch(calls[0].user, /Worker's goal: Build the check/);
 });
 
 test('on: no valid answer (bad JSON, a model error, a timeout) goes to the orchestrator; with none, to you', async () => {
