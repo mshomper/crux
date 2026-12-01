@@ -4,8 +4,9 @@
 // run from a clone never shows it. The key is kept, protected for this Windows user, in the hub's data folder
 // (~/.crux-hub/secrets.json, next to the hub's settings), never in settings.json, the state the page reads, a log or a
 // repo; the page only learns whether one is saved and its last four characters. Folders go into hub.json, where the hub already reads them.
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, renameSync } from 'node:fs';
-import { join, resolve, isAbsolute } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { join, resolve, isAbsolute, basename } from 'node:path';
+import { jsonFile, DamagedFileError } from './safe-json.mjs';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { dataDir } from './relaunch.mjs';
@@ -21,7 +22,10 @@ export const KEY_SHAPE = /^sk-ant-[A-Za-z0-9_-]{20,300}$/;
 // one at the next save. Where nothing can protect it, saving is refused (the environment variables still work).
 export class Secrets {
   constructor({ env = process.env, file = join(dataDir(env), 'secrets.json'), protector = defaultProtector() } = {}) { Object.assign(this, { env, file, protector }); }
-  read() { try { return JSON.parse(readFileSync(this.file, 'utf8').replace(/^\uFEFF/, '')) || {}; } catch { return {}; } }
+  // secrets.json goes through the settings guard (lib/safe-json.mjs): a damaged one is kept with a copy, read as the last good
+  // content (nothing at start), and never written over.
+  get json() { return jsonFile(this.file, { kind: 'object', label: 'Saved API key', lastGoodCopy: false }); }   // no copy: a key an earlier version left in the clear must not be kept in a second file
+  read() { return this.json.load() || {}; }
   // The key, opened. Only when it is about to be used (start, a switch), never for a page.
   get apiKey() {
     const d = this.read();
@@ -44,11 +48,10 @@ export class Secrets {
     if (!KEY_SHAPE.test(k)) throw new Error('That does not look like an Anthropic API key. It starts with sk-ant- (copy it from console.anthropic.com, API keys).');
     if (!this.protector) throw new Error(NO_PROTECT);
     const sealed = this.protector.protect(k);
-    mkdirSync(dataDir(this.env), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    const { anthropicApiKey: _old, ...rest } = this.read();   // the clear copy of an earlier version goes
-    writeFileSync(tmp, JSON.stringify({ ...rest, anthropicApiKeyProtected: sealed, anthropicApiKeyEnd: keyEnd(k) }, null, 1), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    this.json.update(cur => {
+      const { anthropicApiKey: _old, ...rest } = cur || {};   // the clear copy of an earlier version goes
+      return { ...rest, anthropicApiKeyProtected: sealed, anthropicApiKeyEnd: keyEnd(k) };
+    }, { space: 1, mode: 0o600 });
     return k;
   }
 }
@@ -81,16 +84,17 @@ export function checkFolders(list, { exists = existsSync, isDir = p => statSync(
   return { folders, problems };
 }
 
+// ~/crux/hub.json goes through the settings guard (lib/safe-json.mjs): one that will not parse is kept with a copy, reads as the last
+// good content (nothing at start) and is never written over, so a repair by hand never loses the project list.
+const hubJson = file => jsonFile(file, { kind: 'object', label: 'Project list (hub.json)' });
 export function readHubConfig(file = hubConfigFile()) {
-  try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) || {}; } catch { return {}; }
+  return hubJson(file).load() || {};
 }
-// Saves the folders into hub.json, keeping everything else in it.
+// Saves the folders into hub.json, keeping everything else in it. A hub.json that cannot be read is refused (DamagedFileError).
 export function saveProjects(folders, file = hubConfigFile()) {
-  const cfg = readHubConfig(file);
-  cfg.projects = folders.map(f => f.replace(/\\/g, '/'));
-  mkdirSync(resolve(file, '..'), { recursive: true });
-  writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
-  return cfg.projects;
+  const projects = folders.map(f => f.replace(/\\/g, '/'));
+  hubJson(file).update(cfg => ({ ...(cfg || {}), projects }), { newline: true });
+  return projects;
 }
 
 // Saves a dollar limit as the default for every expedition launch (defaults.expedition.envelope.dollars), keeping the rest of
@@ -109,20 +113,21 @@ export function saveDollarCap(dollars, file = hubConfigFile()) {
   const c = checkDollars(dollars);
   if (c.problem) throw new Error(c.problem);
   const n = c.value;
-  // A hub.json that exists but cannot be read is never rewritten: that would drop the user's projects and settings.
-  let cfg = {};
-  if (existsSync(file)) {
-    const text = readFileSync(file, 'utf8').replace(/^﻿/, '');
-    if (text.trim()) {
-      try { cfg = JSON.parse(text); } catch (e) { throw new Error(`${file} could not be read (${e.message}), so the dollar limit was not saved. Fix or remove that file first.`); }
-      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`${file} is not a JSON object, so the dollar limit was not saved.`);
-    }
+  // A hub.json that exists but cannot be read is never rewritten: that would drop the user's projects and settings. The guard keeps
+  // a copy of it and refuses; here the refusal is put in this change's words.
+  try {
+    hubJson(file).update(cur => {
+      const cfg = { ...(cur || {}) };
+      const defaults = cfg.defaults && typeof cfg.defaults === 'object' ? { ...cfg.defaults } : {};
+      const ex = defaults.expedition && typeof defaults.expedition === 'object' ? { ...defaults.expedition } : {};
+      ex.envelope = { ...(ex.envelope && typeof ex.envelope === 'object' ? ex.envelope : {}), dollars: n };
+      defaults.expedition = ex; cfg.defaults = defaults;
+      return cfg;
+    }, { newline: true });
+  } catch (e) {
+    if (e instanceof DamagedFileError) throw new Error(`${basename(file)} could not be read (${e.reason}), so the dollar limit was not saved.${e.copy ? ` A copy was kept as ${e.copy}.` : ''} Fix or remove that file first.`);
+    throw e;
   }
-  const defaults = cfg.defaults && typeof cfg.defaults === 'object' ? cfg.defaults : (cfg.defaults = {});
-  const ex = defaults.expedition && typeof defaults.expedition === 'object' ? defaults.expedition : (defaults.expedition = {});
-  ex.envelope = { ...(ex.envelope && typeof ex.envelope === 'object' ? ex.envelope : {}), dollars: n };
-  mkdirSync(resolve(file, '..'), { recursive: true });
-  writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
   return n;
 }
 

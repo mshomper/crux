@@ -8,7 +8,8 @@
 // the last four characters. Where the key cannot be protected (anything but Windows), the hub says so and the environment
 // variables keep working: ANTHROPIC_API_KEY plus CRUX_HUB_USE_API_KEY=1, which also win over the card when they are set.
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { jsonFile } from './safe-json.mjs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { dataDir } from './relaunch.mjs';
@@ -71,13 +72,11 @@ export class Account {
     this.key = null;         // the saved key while it is in use: in this process's memory only, never in the environment
     this.problem = '';       // plain words when a saved key could not be opened
   }
-  get mode() { try { const m = JSON.parse(readFileSync(this.file, 'utf8').replace(/^﻿/, ''))?.mode; return m === 'plan' || m === 'key' ? m : null; } catch { return null; } }
+  // account.json goes through the settings guard (lib/safe-json.mjs): a copy of a damaged one is kept, and it is not written over.
+  get mode() { const m = jsonFile(this.file, { kind: 'object', label: 'Account choice' }).load()?.mode; return m === 'plan' || m === 'key' ? m : null; }
   setMode(mode) {
     if (mode !== 'plan' && mode !== 'key') throw new Error('Choose Plan sign-in or API key.');
-    mkdirSync(join(this.file, '..'), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ mode }) + '\n');
-    renameSync(tmp, this.file);
+    jsonFile(this.file, { kind: 'object', label: 'Account choice' }).update(() => ({ mode }), { space: 0, newline: true });
   }
   get canProtect() { return !!this.secrets.protector; }
   get envKey() { return !!(this.env.ANTHROPIC_API_KEY && this.env.CRUX_HUB_USE_API_KEY === '1'); }

@@ -83,3 +83,11 @@
   .pset.gset .ps-foot .btn{justify-content:center;min-height:46px}
 }
 @media (prefers-reduced-motion:reduce){ .g-glyph.live .g-ring,.g-glyph.live .g-scan{animation:none} .g-glyph.live .g-scan{opacity:.6;top:50%} }
+
+/* Settings guard (plan Phase A): a data file the hub could not read. Amber, never red: red is Matt's call. Fixed over the top edge, wraps, never scrolls sideways. */
+.damaged-banner{position:fixed;top:0;left:0;right:0;z-index:90;display:grid;gap:2px;padding:6px 12px;background:rgba(40,30,12,.96);border-bottom:1px solid rgba(243,185,85,.5);color:var(--text);font-size:13px;line-height:1.4;max-height:30vh;overflow-y:auto;overflow-x:hidden}
+.damaged-banner[hidden]{display:none}
+.damaged-banner .damaged-row{display:flex;gap:8px;align-items:flex-start;min-width:0}
+.damaged-banner .icon{flex:none;width:16px;height:16px;margin-top:2px;color:var(--warn)}
+.damaged-banner span{min-width:0;overflow-wrap:anywhere}
+.damaged-banner b{font-family:var(--mono);font-weight:600}

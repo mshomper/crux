@@ -8,8 +8,8 @@
 //    hub-level choice of provider and model, the client, and the usage event for each outside call. The provider is chosen
 //    by hub setup only: nothing an agent or a repo file says can pick a provider, a model or an address. 'local' allows a
 //    model on this machine only (the Ollama preset, loopback addresses only). No key is ever logged.
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
+import { jsonFile, DamagedFileError } from './safe-json.mjs';
 import { dataDir } from './relaunch.mjs';
 import { defaultProtector, NO_PROTECT } from './account.mjs';
 import { ProviderClient, ProviderError, PRESETS, ERROR_MESSAGES, ASPECT_RATIOS, fallbackCostUSD, PRICES, IMAGE_PRICES, looksSecret } from './providers.mjs';
@@ -20,7 +20,10 @@ export const KEY_FORMAT = /^\S{8,400}$/;
 
 export class ProviderKeys {
   constructor({ env = process.env, file = join(dataDir(env), 'provider-keys.json'), protector = defaultProtector() } = {}) { Object.assign(this, { env, file, protector, opened: new Map() }); }
-  read() { try { return JSON.parse(readFileSync(this.file, 'utf8').replace(/^﻿/, '')) || {}; } catch { return {}; } }
+  // provider-keys.json goes through the settings guard (lib/safe-json.mjs): a damaged one is kept with a copy, reads as the last
+  // good content (nothing at start) and is never written over.
+  get json() { return jsonFile(this.file, { kind: 'object', label: 'Outside providers\' keys' }); }
+  read() { return this.json.load() || {}; }
   // The key, opened. Only when a call is about to be made, never for a page.
   // Opened once and kept in this object's memory (the Windows open is a blocking PowerShell run, too slow for every call);
   // the copy is dropped when a key is saved. A key that could not be opened is not remembered, so the next call tries again.
@@ -36,41 +39,32 @@ export class ProviderKeys {
       return k;
     } catch { return null; }
   }
-  // The saved keys for a change: like read(), but a file that exists and cannot be read or parsed is an error, not an empty list,
-  // so a save or a remove never rewrites it with only the one change and loses the other keys.
-  readForWrite() {
-    let text;
-    try { text = readFileSync(this.file, 'utf8'); }
-    catch (e) { if (e?.code === 'ENOENT') return {}; throw new Error('The saved keys file could not be read, so nothing was changed. Check provider-keys.json in the hub\'s data folder.'); }
-    let all;
-    try { all = JSON.parse(text.replace(/^﻿/, '')); } catch { all = undefined; }
-    if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('The saved keys file is damaged, so nothing was changed. Check provider-keys.json in the hub\'s data folder.');
-    return all;
+  // A save or a remove reads the file first and refuses a damaged one (a copy is kept), so it never rewrites it with only the one
+  // change and loses the other keys.
+  guarded(fn) {
+    try { return fn(); }
+    catch (e) {
+      if (e instanceof DamagedFileError) throw new Error(`The saved keys file is damaged, so nothing was changed.${e.copy ? ` A copy was kept as ${e.copy}.` : ''} Repair provider-keys.json in the hub's data folder by hand, or delete it to start fresh.`);
+      throw e;
+    }
   }
+  change(fn) { return this.guarded(() => this.json.update(fn, { space: 1, mode: 0o600 })); }
   save(provider, key) {
     if (!PRESETS[provider] || !PRESETS[provider].needsKey) throw new Error(`${provider} takes no key.`);
     const k = String(key || '').trim();
     if (!KEY_FORMAT.test(k)) throw new Error('That does not look like a key (no spaces, at least 8 characters).');
     if (!this.protector) throw new Error(NO_PROTECT);
-    const all = this.readForWrite();
+    this.guarded(() => this.json.assertWritable());   // before the key is sealed: a refusal leaves nothing half done
     const sealed = this.protector.protect(k);
-    mkdirSync(dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ ...all, [provider]: { protected: sealed, end: k.slice(-4) } }, null, 1), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    this.change(all => ({ ...(all || {}), [provider]: { protected: sealed, end: k.slice(-4) } }));
     this.opened.delete(provider);
   }
   // Remove a saved key. A key that is not there is not an error.
   remove(provider) {
     if (!PRESETS[provider] || !PRESETS[provider].needsKey) throw new Error(`${provider} takes no key.`);
-    const all = this.readForWrite();
-    if (all[provider]) {
-      delete all[provider];
-      mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp`;
-      writeFileSync(tmp, JSON.stringify(all, null, 1), { mode: 0o600 });
-      renameSync(tmp, this.file);
-    }
+    this.guarded(() => this.json.assertWritable());
+    const all = this.read();
+    if (all[provider]) this.change(cur => { const next = { ...(cur || {}) }; delete next[provider]; return next; });
     this.opened.delete(provider);
   }
   get canProtect() { return !!this.protector; }
