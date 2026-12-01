@@ -19,7 +19,9 @@ For you:
 
 ## Decision
 
-**B: Committed stills script in crux.** A tool under hub/tools that starts a safe test hub, takes the pictures, stops it and cleans up. The check knows it because it's committed and unchanged from main.
+**A: Hub tool: take_stills.** A new agent tool, take_stills(url, shots). Each shot gives a width (desktop or phone), an optional dark or light scheme, and a few simple steps: click a button by its label or selector, type into a box, wait for text. The hub opens a headless Edge with a throwaway profile, takes each shot, closes Edge, and posts the pictures as visuals, returning their ids. Only http://127.0.0.1 or localhost addresses, never port 4747 or 4748; capped at about 8 shots and 60 s per call; logged like other tool calls.
+
+Reason: Matt pressed B by mistake and corrected it to A in chat straight away (2026-12-01).
 
 ## Context
 
@@ -27,7 +29,7 @@ Workers take stills for every visible change (Matt's rule: nothing a user sees i
 
 ## Options
 
-### A: Hub tool: take_stills (recommended)
+### A: Hub tool: take_stills (chosen) (recommended)
 
 A new agent tool, take_stills(url, shots). Each shot gives a width (desktop or phone), an optional dark or light scheme, and a few simple steps: click a button by its label or selector, type into a box, wait for text. The hub opens a headless Edge with a throwaway profile, takes each shot, closes Edge, and posts the pictures as visuals, returning their ids. Only http://127.0.0.1 or localhost addresses, never port 4747 or 4748; capped at about 8 shots and 60 s per call; logged like other tool calls.
 - Pro: Works in every project and every branch, now
@@ -38,7 +40,7 @@ A new agent tool, take_stills(url, shots). Each shot gives a width (desktop or p
 - Con: Simple steps only; an unusual page may still need a hand-made script
 - Effort: Medium (one implementer, then a reviewer)
 
-### B: Committed stills script in crux (chosen)
+### B: Committed stills script in crux
 
 A tool under hub/tools that starts a safe test hub, takes the pictures, stops it and cleans up. The check knows it because it's committed and unchanged from main.
 - Pro: Simple; no new agent tool
