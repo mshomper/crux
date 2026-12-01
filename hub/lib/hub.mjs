@@ -28,6 +28,7 @@ import { scriptsFor, parseCommand, changedDiff } from './permission-scripts.mjs'
 import { totalsOf, sumCost } from '../public/usage.js';
 import { summariseDue, SUMMARY_MODEL } from './month-summaries.mjs';
 import { Offload } from './offload.mjs';
+import { takeStills } from './stills.mjs';
 import { approvals, gitState, gitLines, realRun, unansweredQuestions, tidyUps, clip, INSTRUCTION_MAX, INDEX_LINES_MAX } from './handoff-facts.mjs';
 import { Conductor, CONDUCTOR, CONDUCTOR_ROLE, briefText } from './conductor.mjs';
 import { ExpeditionWatchdog, HUB_STOPS as EXPEDITION_HUB_STOPS } from './expedition-watchdog.mjs';
@@ -1213,6 +1214,19 @@ export class Hub {
     p.log.append('visual', { thread: agent.thread, from: agent.name, visual: attachment.id, kind: 'image', attachment, caption: String(caption || '').slice(0, 200) });
     return attachment.id;
   }
+
+  // take_stills (decision 87 A): pictures of a page on this PC, posted like post_visual PNGs. Returns the ids ("<id>.png", as a summary's
+  // visuals want them). The call is logged as one stills_call line, with the plain reason when it was refused or failed.
+  async takeStills(p, agent, { url, shots }) {
+    const at = Date.now(), ids = [];
+    let error = null;
+    try {
+      for (const s of await this.stillsRunner({ url, shots })) ids.push(this.postImage(p, agent, s.png, s.name));
+      return ids;
+    } catch (e) { error = String(e.message || e).slice(0, 300); throw e; }
+    finally { p.log.append('stills_call', { thread: agent.thread, from: agent.name, url: String(url).slice(0, 200), shots: Array.isArray(shots) ? shots.length : 0, ids, ok: !error, ...(error ? { error } : {}), ms: Date.now() - at }); }
+  }
+  stillsRunner = takeStills;   // tests put a fake browser here
 
   // ---------- outside models (decision 80): the per-project switch, kept in hub settings only ----------
   outsideMode(p) { return this.settings.outsideMode?.(p.dir) || 'off'; }
