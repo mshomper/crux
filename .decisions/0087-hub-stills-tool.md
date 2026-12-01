@@ -1,7 +1,7 @@
 # 0087 How should agents take screenshots of their work?
 
-- Status: open
-- Date: 2026-12-01
+- Status: decided
+- Date: 2026-12-01, decided 2026-12-01
 - Lenses: architecture
 - Builds on: 0043, 0067, 0073
 - Settles: agent screenshots = a hub tool drives the installed Edge headless against local addresses only (never the live hub) and posts the stills as visuals; agents don't write their own browser scripts
@@ -16,6 +16,10 @@ For you:
 - No more permission cards for screenshot runs: the hub takes the pictures itself, so there's no unseen script for the check to doubt
 - Only addresses on this PC are accepted, never the live hub on 4747 and never a site on the internet
 - Uses the Edge already on your PC; nothing is installed
+
+## Decision
+
+**B: Committed stills script in crux.** A tool under hub/tools that starts a safe test hub, takes the pictures, stops it and cleans up. The check knows it because it's committed and unchanged from main.
 
 ## Context
 
@@ -34,7 +38,7 @@ A new agent tool, take_stills(url, shots). Each shot gives a width (desktop or p
 - Con: Simple steps only; an unusual page may still need a hand-made script
 - Effort: Medium (one implementer, then a reviewer)
 
-### B: Committed stills script in crux
+### B: Committed stills script in crux (chosen)
 
 A tool under hub/tools that starts a safe test hub, takes the pictures, stops it and cleans up. The check knows it because it's committed and unchanged from main.
 - Pro: Simple; no new agent tool

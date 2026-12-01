@@ -7,7 +7,7 @@
  "lenses": [
   "architecture"
  ],
- "status": "open",
+ "status": "decided",
  "lead": "Should the hub give every agent a 'take stills' tool that photographs a page on this PC with Edge and posts the pictures, instead of each agent writing its own screenshot script? I recommend it: it works in every project and branch, and screenshots stop reaching you as permission cards.",
  "for_you": [
   "Agents start their app as usual, then ask the hub for stills at desktop and phone width; the pictures arrive already posted, ready for a question card",
@@ -73,9 +73,9 @@
  "recommendation": "A: a hub tool that takes stills with Edge, so every project gets screenshots without permission cards.",
  "confidence": "medium",
  "change_mind": "If driving Edge headless proves flaky on this PC, fall back to B for crux and revisit.",
- "chosen": null,
+ "chosen": "B",
  "reason": "",
- "decided_on": null,
+ "decided_on": "2026-12-01",
  "superseded_by": null,
  "challenge": null,
  "settles": [
