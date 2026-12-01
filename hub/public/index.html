@@ -26,6 +26,7 @@
 <link rel="stylesheet" href="account.css">
 <link rel="stylesheet" href="lists-card.css">
 <link rel="stylesheet" href="guard.css">
+<link rel="stylesheet" href="tip.css">
 <link rel="stylesheet" href="expedition.css">
 </head>
 <body>
@@ -62,9 +63,11 @@
   <div id="win-park" hidden>
     <!-- The window's own buttons: columns.js keeps them at the end of the right-most column's header. -->
     <span class="win-acts" id="win-acts">
-      <button class="btn ghost icon-only" id="phone-alerts" hidden aria-label="Phone notifications" title="Phone notifications"><svg class="icon"><use href="#i-bell"/></svg></button>
-      <button class="btn ghost" id="open-board" title="The memory board"><svg class="icon"><use href="#i-board"/></svg>Board</button>
-      <a class="btn ghost" id="all-projects" href="/all" target="_blank" rel="noopener" title="Every project's decision records (the roll-up page), in a new tab"><svg class="icon"><use href="#i-page"/></svg>All decisions<svg class="icon ext" aria-hidden="true"><use href="#i-external"/></svg></a>
+      <!-- Icon-only (plan Phase B): the label is data-tip, shown by tip.js; no native title (slow, unstyled). -->
+      <button class="btn ghost icon-only icon-tool" id="phone-alerts" hidden aria-label="Phone notifications" data-tip="Phone notifications"><svg class="icon"><use href="#i-bell"/></svg></button>
+      <button class="btn ghost icon-only icon-tool" id="open-git" aria-label="Git" data-tip="Git"><svg class="icon"><use href="#i-git"/></svg><span class="tool-badge" id="git-badge" hidden></span></button>
+      <button class="btn ghost icon-only icon-tool" id="open-board" aria-label="Board" data-tip="Board"><svg class="icon"><use href="#i-board"/></svg></button>
+      <a class="btn ghost icon-only icon-tool" id="all-projects" href="/all" target="_blank" rel="noopener" aria-label="All decisions (new tab)" data-tip="All decisions (new tab)"><svg class="icon"><use href="#i-page"/></svg></a>
     </span>
   </div>
   <template id="conv-tpl">
@@ -79,9 +82,9 @@
         <div class="head-actions">
           <button type="button" class="btn ghost icon-only c-voice" data-c="voice" hidden aria-label="Voice" aria-pressed="false"><svg class="icon"><use href="#i-voice"/></svg><span class="vmark" aria-hidden="true"></span></button>
           <button type="button" class="btn ghost icon-only c-pin" data-c="pin" aria-pressed="false"><svg class="icon"><use href="#i-pin"/></svg></button>
-          <button type="button" class="btn ghost icon-only c-close" data-c="close" hidden aria-label="Close this column" title="Close this column"><svg class="icon"><use href="#i-x"/></svg></button>
-          <button type="button" class="btn ghost c-retire-finished" data-c="retire-finished" hidden title="This worker's job is done: stop it, no replacement"><svg class="icon"><use href="#i-check"/></svg>Retire</button>
-          <button type="button" class="btn ghost c-retire" data-c="retire" hidden title="Hand the work to a fresh agent: it writes a handoff first"><svg class="icon"><use href="#i-handoff"/></svg>Hand off</button>
+          <button type="button" class="btn ghost icon-only c-close" data-c="close" hidden aria-label="Close this column" data-tip="Close this column"><svg class="icon"><use href="#i-x"/></svg></button>
+          <button type="button" class="btn ghost icon-only icon-tool c-retire-finished" data-c="retire-finished" hidden aria-label="Retire" data-tip="Retire"><svg class="icon"><use href="#i-check"/></svg></button>
+          <button type="button" class="btn ghost icon-only icon-tool c-retire" data-c="retire" hidden aria-label="Hand off" data-tip="Hand off"><svg class="icon"><use href="#i-handoff"/></svg></button>
         </div>
       </header>
       <section class="feed" aria-live="polite"></section>
@@ -115,6 +118,15 @@
       <label class="board-filter"><svg class="icon"><use href="#i-search"/></svg><input id="board-filter" type="search" placeholder="Filter: words, D0031, R005" aria-label="Filter the board" autocomplete="off" spellcheck="false"></label>
     </div>
     <div id="board-body" class="board-body"></div>
+  </aside>
+  <!-- The same side panel, holding Git (Phase D fills it). Only one of the Board and this is ever unhidden (side-panel.js). -->
+  <aside class="board git-panel" id="git" hidden aria-label="Git">
+    <header class="board-head">
+      <h2><span class="hud-k">Git</span><span id="git-project"></span></h2>
+      <span class="board-total"></span>
+      <button class="btn ghost icon-only" id="close-git" aria-label="Close Git" data-tip="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="git-soon">Git view coming</div>
   </aside>
 </div>
 
@@ -175,6 +187,7 @@
     <symbol id="i-voice" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18 6.5a7.5 7.5 0 0 1 0 11"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/><path d="M11.5 13.5L20 4"/></symbol>
     <symbol id="i-board" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24"><circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="12" r="2"/><path d="M7 8v8M9 6.5c4 .5 6 2 7 4"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>

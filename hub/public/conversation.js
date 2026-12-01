@@ -165,7 +165,7 @@ export class Conversation {
     b.setAttribute('aria-pressed', String(!!pinned));
     const tip = pinned ? (multi ? 'Unpin: close this column' : 'Unpin')
       : multi ? 'Pin: keep this column open' : 'Pin: keep this thread open; the next thread you open goes beside it';
-    b.title = tip; b.setAttribute('aria-label', tip);
+    b.dataset.tip = tip; b.setAttribute('aria-label', tip);   // the styled tip (tip.js), not a native title
     // A column that is not pinned, beside others, can be closed.
     this.closeBtn.hidden = !!pinned || !multi;
   }

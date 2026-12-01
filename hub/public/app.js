@@ -4,6 +4,9 @@ import { expeditionCluster, clusterLine, liveMembers } from './expedition-map.js
 import { ExpeditionPanel } from './expedition-launch.js';
 import { draftCard, finishedCard, closedOf, draftSeed, draftBody, proposalSeed } from './expedition-cards.js';
 import { initPhone } from './phone.js';
+import { HudTip } from './tip.js';
+import { togglePanel, normalizePanel } from './side-panel.js';
+import { mergeQuestionCount } from './merge-question.js';
 import { EFFORTS, hueOf, family, modelOf, modelLabel, pips, describe } from './models.js';
 import { robot } from './robots.js';
 import { hudBoot, openPanel, closePanel } from './hud.js';
@@ -86,7 +89,7 @@ const focusIfDesk = el => { if (fineMq.matches && !phoneMq.matches && el && !el.
 new SideResizer({ app: $('#app'), grip: $('#side-grip'), canResize: matchMedia('(min-width: 721px) and (pointer: fine)'), onResize: () => placeModelMenu() });
 const EXPEDITION_STOP_READY = true;   // phase 5: POST /api/expedition/stop
 const map = new LiveMap($('#hud'), {
-  open: t => t === 'board' ? ($('#board').hidden = false, render()) : selectThread(t),
+  open: t => t === 'board' || t === 'git' ? setPanel(t, { focus: false }) : selectThread(t),   // a link from a notice or the map opens a panel
   // a project on the All projects map (decision 57 C): its thread, in that project
   openIn: (name, t) => { const p = S.projects.find(x => x.name === name); if (p) openThreadIn(p, t); },
   // The Expedition module: Stop sends the expedition straight to its report (spec 5). Asks first, then tells the hub.
@@ -295,7 +298,7 @@ function reloadForUpdate(version) {
     sessionStorage.setItem('crux-hub:updated', version || 'a new version');
     // Every column's half-typed message, by thread (the open columns themselves are kept in local storage).
     const compose = Object.fromEntries(cols.all().filter(c => c.input.value).map(c => [c.thread, c.input.value]));
-    sessionStorage.setItem('crux-hub:resume-view', JSON.stringify({ board: !$('#board').hidden, compose, filter: $('#board-filter').value }));
+    sessionStorage.setItem('crux-hub:resume-view', JSON.stringify({ panel: curPanel(), board: curPanel() === 'board', compose, filter: $('#board-filter').value }));
   } catch { }
   location.reload();
   return new Promise(() => { });   // nothing more happens on this page
@@ -312,7 +315,8 @@ function afterUpdate() {
     const typed = typeof view.compose === 'string' ? { [cols.kb]: view.compose } : view.compose || {};
     for (const c of cols.all()) if (typed[c.thread]) { c.input.value = c.compose.text = typed[c.thread]; c.autosize(); }
     if (view.filter) $('#board-filter').value = view.filter;
-    if (view.board) { $('#board').hidden = false; render(); }
+    const panel = normalizePanel(view.panel) || (view.board ? 'board' : null);   // which panel was open (older views stored the board only)
+    if (panel) setPanel(panel, { focus: false });
   }
   if (updated) toast(`Updated to ${updated}`, 'info');
 }
@@ -1310,8 +1314,12 @@ function renderBoard() {
 function render() {
   S.hub = null;   // the state may have changed: every project's counts are worked out again, once, for this render
   // The board first: whether it is open decides the width the columns share.
-  $('#app').classList.toggle('with-board', !$('#board').hidden);
-  $('#open-board').classList.toggle('on', !$('#board').hidden);
+  const panel = curPanel();
+  $('#app').classList.toggle('with-side', !!panel);
+  $('#app').classList.toggle('with-board', !!panel);   // the old name, kept as an alias until the CSS has moved
+  $('#open-board').classList.toggle('on', panel === 'board');
+  $('#open-git').classList.toggle('on', panel === 'git');
+  renderGitButton();
   $('#board-filter').placeholder = filterHint({ narrow: phoneMq.matches });
   renderProjects(); cols.render(); renderThreads(); renderBoard(); renderModelMenu();
   updateMap();
@@ -1613,7 +1621,7 @@ addEventListener('keydown', e => {
   if (S.mmenu) return closeModelMenu();
   if (S.hubMenu) { closeHubMenu(); return $('#hub-menu-btn').focus(); }
   if (S.projMenu) { S.projMenu = false; renderProjects(); return $('[data-proj-toggle]')?.focus(); }
-  if (!$('#board').hidden && !document.querySelector('dialog[open]')) setBoard(false);   // Escape closes the board too
+  if (curPanel() && !document.querySelector('dialog[open]')) setPanel(null);   // Escape closes whichever side panel is open
 });
 addEventListener('resize', () => { placeModelMenu(); for (const c of cols.all()) c.autosize(); });
 
@@ -1635,7 +1643,7 @@ if (matchMedia('(pointer: coarse)').matches) new ViewportFit(document.documentEl
 function placeBell() {
   const bell = $('#phone-alerts');
   if (phoneMq.matches) $('.side-head').insertBefore(bell, $('.hub-menu-wrap'));
-  else $('#win-acts').insertBefore(bell, $('#open-board'));
+  else $('#win-acts').insertBefore(bell, $('#open-git'));
 }
 placeBell();
 phoneMq.addEventListener('change', () => { placeBell(); render(); });
@@ -1846,14 +1854,33 @@ function toggleRouting() {
     S.settings = settings; render();
   });
 }
-function setBoard(open) {
-  $('#board').hidden = !open;
+// The one side panel (plan Phase B): holds the Board or Git, never both. Which one is open is read from the two asides, so no other
+// code can leave both open. setPanel('board' | 'git' | null).
+function curPanel() { return !$('#board').hidden ? 'board' : !$('#git').hidden ? 'git' : null; }
+function setPanel(which, { focus = true } = {}) {
+  const was = curPanel(), panel = normalizePanel(which);
+  $('#board').hidden = panel !== 'board';
+  $('#git').hidden = panel !== 'git';
   render();
-  if (open && !matchMedia('(pointer: coarse)').matches) $('#board-filter').focus({ preventScroll: true });
-  if (!open) $('#open-board').focus({ preventScroll: true });
+  if (!focus) return;
+  if (panel === 'board' && !matchMedia('(pointer: coarse)').matches) $('#board-filter').focus({ preventScroll: true });
+  if (!panel && was) $(was === 'git' ? '#open-git' : '#open-board').focus({ preventScroll: true });
 }
-$('#open-board').addEventListener('click', () => setBoard($('#board').hidden));
-$('#close-board').addEventListener('click', () => setBoard(false));
+// The Git button: the project's name in the panel, and the red count of merge questions waiting on you. Only questions the merge
+// pass accepts (merge-question.js) count; nothing else turns the button red.
+function renderGitButton() {
+  const p = proj();
+  $('#git-project').textContent = p?.name || '';
+  const n = p ? mergeQuestionCount(openQuestions(p)) : 0, badge = $('#git-badge');
+  badge.hidden = !n; badge.textContent = n > 99 ? '99+' : String(n);
+  const tip = n ? `Git (${n} merge question${n === 1 ? '' : 's'} waiting)` : 'Git';
+  $('#open-git').dataset.tip = tip; $('#open-git').setAttribute('aria-label', tip);
+}
+new HudTip();
+$('#open-board').addEventListener('click', () => setPanel(togglePanel(curPanel(), 'board')));
+$('#open-git').addEventListener('click', () => setPanel(togglePanel(curPanel(), 'git')));
+$('#close-board').addEventListener('click', () => setPanel(null));
+$('#close-git').addEventListener('click', () => setPanel(null));
 $('#board-filter').addEventListener('input', () => renderBoard());
 $('#board-filter').addEventListener('keydown', e => { if (e.key === 'Escape' && e.target.value) { e.stopPropagation(); e.target.value = ''; renderBoard(); } });
 // A column header's own buttons (pin and close are handled by the columns): Back on a phone, Retire and Hand off
