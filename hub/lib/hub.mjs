@@ -37,6 +37,8 @@ import { pageEvents, olderPage, waitingOf, agentsFor, partsOf, diffParts } from 
 import { isProposal, proposalsOf } from './expedition-report.mjs';
 import { profileView, createProfile, SYSTEM as IMPORT_SYSTEM, buildUser as importUser, parseBatch, looksCut, TOO_LONG, countsOf, countsLine, applyBatch, BatchStore, IMPORT_CAP, IMPORT_MODEL } from './profile.mjs';
 import { dataDir } from './relaunch.mjs';
+import { GitWatch, seenFileOf, hubMadeFileOf } from './git-watch.mjs';
+import { queuedRunner } from './git-queue.mjs';
 import { writeFileSync, mkdirSync } from 'node:fs';
 
 export class Project {
@@ -120,8 +122,12 @@ export class Hub {
   // (server.mjs: <data>/conductor). Null: no Conductor (tests that do not ask for one).
   // checker: the one-shot permission check (decision 66, lib/permission-check.mjs); tests pass one with a stubbed model.
   // Left out, it is made on first use: the Agent SDK on this machine's sign-in, or the API when a key is set up.
-  constructor({ projects, memory = new Memory(), defaults = {}, agentHome = homedir(), settings = new HubSettings(), noAgents = false, conductorDir = null, checker = null, expeditionWatch = {}, rotateLogs = !noAgents, summariser = null, profileCall = null, batches = null, promptFile = null, offload = null }) {
+  constructor({ projects, memory = new Memory(), defaults = {}, agentHome = homedir(), settings = new HubSettings(), noAgents = false, conductorDir = null, checker = null, expeditionWatch = {}, rotateLogs = !noAgents, summariser = null, profileCall = null, batches = null, promptFile = null, offload = null, watchGit = null, gitRun = null }) {
     this.noAgents = !!noAgents;
+    // The git watch (git panel plan, Phase C1): polls git and GitHub for each project that is a git repo. Never on a test hub
+    // (no real fetch), unless a test asks and passes a fake runner (gitRun(dir) -> run(cmd, args, cwd)).
+    this.watchesGit = watchGit == null ? !noAgents : !!watchGit;
+    this.gitRun = gitRun;
     // Decision 79 A: the profile import. profileCall is the one model call with no tools that sorts an export (made on first
     // use; tests pass a fake). The proposed text waits in the hub's data folder until it is accepted or cancelled.
     this.profileCall = profileCall;
@@ -303,6 +309,21 @@ export class Hub {
   on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   emit(ev) { for (const fn of this.listeners) fn(ev); }
 
+  // An agent's tool call came back (agent.mjs pairs the result with its call by tool_use_id): a push or a merge it ran is recorded as the
+  // hub's own, so the git watch can tell it from one made outside the hub. Only a result that was not an error (never a denied push).
+  onToolResult(p, agent, info) {
+    p.gitWatch?.recordToolResult({ agent: agent.name, command: info.command, ok: info.ok, cwd: info.cwd }).catch(() => { });
+  }
+  // GET /api/git/<project> and its Refresh. A project that is not a git repo (or a test hub) answers with a plain "not watching".
+  gitView(name) {
+    const p = this.project(String(name || ''));
+    return p.gitWatch ? p.gitWatch.view() : { project: p.name, watching: false, feed: [], errors: [], note: this.watchesGit ? 'This project is not a git repository.' : 'The git watch is off on a test hub.' };
+  }
+  async gitRefresh(name) {
+    const p = this.project(String(name || ''));
+    return p.gitWatch ? p.gitWatch.refresh() : this.gitView(name);
+  }
+
   addProject(dir) {
     const p = new Project(dir, { repair: this.rotatesLogs });
     if (p.name === CONDUCTOR) throw new Error(`"${CONDUCTOR}" is the Conductor's own name; rename that folder to add it as a project.`);
@@ -319,6 +340,11 @@ export class Hub {
     p.log.on(ev => this.emit({ ...ev, project: p.name, logged: true }));
     p.desk.notice = text => this.notice(p, 'orchestrator', text);
     if (this.noAgents) p.desk.local = true;   // a test hub never pushes decision records to the real GitHub
+    if (this.watchesGit && p.desk.usable()) {
+      p.gitWatch = new GitWatch({ dir: p.dir, name: p.name, log: p.log, run: (this.gitRun || queuedRunner)(p.dir), isPaused: () => this.isPaused(p), seenFile: seenFileOf(p.dir), hubMadeFile: hubMadeFileOf(p.dir) });
+      const t = setTimeout(() => p.gitWatch.start(), 3000);   // after the hub is up; the first poll is not part of start-up
+      t.unref?.();
+    }
     p.board.freshPages();   // decision 41: pages are local, so rebuild any a pull left missing or stale
     return p;
   }

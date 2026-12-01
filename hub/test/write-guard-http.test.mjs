@@ -106,7 +106,9 @@ test('every POST route refuses a request with no device cookie (one request per 
   // 43 with the Account card (decision 78 A): /api/account and /api/account/signin.
   // 46 with the profile in the Account card (decision 79 A): /api/profile/create, /import and /prompt.
   // 47 with the outside providers' keys (decision 81 A): /api/outside/key.
-  assert.equal(routes.filter(r => !OPEN.includes(r)).length, 47, `47 routes need a paired device: ${routes.join(' ')}`);
+  // 48 with the git panel's Refresh (plan Phase C1): POST /api/git/<project>/refresh, paired like any change.
+  assert.equal(routes.filter(r => !OPEN.includes(r)).length, 48, `48 routes need a paired device: ${routes.join(' ')}`);
+  assert.ok(routes.includes('/api/git/refresh'), '/api/git/refresh is among the routes checked');
   assert.ok(routes.includes('/api/outside/key'), '/api/outside/key is among the routes checked');
   for (const r of ['/api/account','/api/account/signin', '/api/profile/create', '/api/profile/import', '/api/profile/prompt']) assert.ok(routes.includes(r), `${r} is among the routes checked`);
   for (const r of ['/api/voice/switch', '/api/voice/setup', '/api/voice/listen', '/api/voice/say', '/api/lists/add', '/api/lists/access', '/api/lists/remove', '/api/expedition', '/api/expedition/stop', '/api/expedition/dismiss']) assert.ok(routes.includes(r), `${r} is among the routes checked`);

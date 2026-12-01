@@ -289,6 +289,10 @@ const routes = {
   // The conductor alone (its events change often; the page reads this instead of the whole state), and one entry's words.
   'GET /api/conductor': () => ({ conductor: hub.conductor?.view() || null, seq: streamSeq }),
   'GET /api/entry': ({ project, id }) => hub.entryBody(project, id),
+  // The git watch (plan Phase C1): the state and the feed for the first load, and Refresh (at most once per 15 s; a paired device, like
+  // any change). The feed comes from here, not from the page's event stream.
+  'GET /api/git': ({ project }) => hub.gitView(project),
+  'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
   'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),
   // Decision 50: one decision's brief, for the card's pop-up (read only, like the state).
   'GET /api/older': ({ project, thread, before, ts }) => hub.older(project, thread, before, ts),
@@ -649,7 +653,10 @@ async function handle(req, res) {
       req.on('close', () => { push.desktopDetach(client, listener); clearInterval(ping); });
       return;
     }
-    const key = `${req.method} ${url.pathname}`;
+    // The git panel's own paths (GET /api/git/<project>, POST /api/git/<project>/refresh) name the project in the path.
+        // (The bare POST /api/git/refresh also works, with the project in the body.)
+    const gitPath = /^\/api\/git\/(?!refresh$)([^/]+)(\/refresh)?$/.exec(url.pathname);
+    const key = `${req.method} ${gitPath ? (gitPath[2] ? '/api/git/refresh' : '/api/git') : url.pathname}`;
     const route = routes[key];
     if (route) {
       // Decision 47: every change needs a paired device's cookie (checked before the body is read), except the three
@@ -660,6 +667,7 @@ async function handle(req, res) {
         if (!ctx.device) return send(res, 401, { error: NOT_PAIRED, pair: true });
       }
       const input = req.method === 'POST' ? await body(req, BODY_LIMIT[url.pathname], TOO_BIG[url.pathname]) : Object.fromEntries(url.searchParams);
+      if (gitPath) { try { input.project = decodeURIComponent(gitPath[1]); } catch { input.project = ''; } }
       // Big changes ask for Face ID or Windows Hello, from the phone and from this PC alike (Matt, 2026-11-12). Not with
       // the guard off; and showing a code to pair the phone needs none on the PC. A PC with no passkey yet sets one up
       // with that same prompt (no code); where Windows Hello is not available it goes ahead, with a push.
