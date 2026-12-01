@@ -275,7 +275,7 @@ test('All projects has no message box and reads from the top; it is never pruned
 
 test('the page: the hub-wide row, the renamed roll-up link, the map counter', () => {
   assert.match(HTML, /<nav id="hub-threads" class="hub-threads" aria-label="Every project" hidden><\/nav>\s*<nav id="projects"/, 'above the project switcher');
-  assert.match(HTML, /id="all-projects"[^>]*>.*All decisions/, 'the roll-up page is All decisions now');
+  assert.match(HTML, /id="all-projects"[^>]*data-tip="All decisions[^"]*"/, 'the roll-up page is All decisions now (icon-only: its label is the tip)');
   assert.doesNotMatch(HTML, />All projects</);
   assert.match(HTML, /<link rel="stylesheet" href="all-projects\.css">/);
   const row = /function renderHubThreads\(\)[\s\S]*?\n\}/.exec(APP)[0];

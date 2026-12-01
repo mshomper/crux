@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en" data-hud>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Crux Hub · Git panel mockup</title>
+<style>
+:root{--bg:#0b0d11;--panel:#10141a;--surface:#161b22;--surface2:#1c222b;--line:rgba(255,255,255,.075);--line2:rgba(255,255,255,.12);
+  --text:#e7eaf0;--muted:#a2aab7;--faint:#808a99;--accent:#8ea8ff;--accent-bg:rgba(142,168,255,.14);
+  --good:#5fd3ae;--good-bg:rgba(95,211,174,.13);--warn:#f3b955;--warn-bg:rgba(243,185,85,.13);--bad:#f2727a;--bad-bg:rgba(242,114,122,.13);
+  --font:"Segoe UI Variable Text","Segoe UI",Inter,system-ui,-apple-system,sans-serif;--mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+  --hud-cyan:#6fe3ff;--hud-ice:#d8f6ff;--hud-dim:rgba(111,227,255,.55);--hud-line:rgba(111,227,255,.16);--hud-edge:rgba(111,227,255,.22);--hud-edge2:rgba(111,227,255,.4);
+  --hud-label:rgba(150,232,255,.74);--hud-plate:rgba(18,26,37,.82);--hud-plate-red:rgba(30,16,22,.78);--cut:10px;
+  --opus:#b47cff;--sonnet:#38d9ec;--haiku:#ff7fd1;--fable:#d58a58;--you:#e7eaf0;
+  --row:32px;--ease:cubic-bezier(.3,.7,.3,1)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.5 var(--font);-webkit-font-smoothing:antialiased;overflow:hidden;overflow:clip}
+button{font:inherit;color:inherit}
+.icon{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.mono{font-family:var(--mono)}
+
+/* ---------- shell ---------- */
+.app{display:grid;grid-template-columns:248px minmax(0,1fr) minmax(0,440px);grid-template-rows:minmax(0,1fr);height:100dvh}
+.side,.main,.git,.convo,.git-body{min-height:0}
+.side{border-right:1px solid var(--hud-line);background:linear-gradient(180deg,#0d131b,#0a0e14);display:flex;flex-direction:column;min-width:0}
+.brand{display:flex;align-items:center;gap:9px;padding:16px 16px 10px;font-weight:600}
+.side-label{font:600 10.5px/1 var(--mono);letter-spacing:.22em;color:var(--hud-label);padding:16px 14px 7px;display:flex;align-items:center;gap:8px}
+.side-label::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--hud-line),transparent)}
+.thread{display:flex;gap:10px;align-items:center;margin:2px 8px;padding:9px 8px;border:1px solid transparent;border-radius:2px;min-width:0;position:relative}
+.thread.on{border-color:var(--hud-edge);background:linear-gradient(90deg,rgba(111,227,255,.09),rgba(111,227,255,.02) 70%)}
+.thread.on::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:2px;background:var(--hud-cyan);box-shadow:0 0 10px var(--hud-cyan)}
+.ava{width:34px;height:34px;border-radius:4px;border:1.5px solid var(--c,var(--hud-edge2));display:grid;place-items:center;color:var(--c);flex:none}
+.thread b{display:block;font-weight:600;font-size:14px}
+.thread small{display:block;color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thread>div{min-width:0}
+.count{margin-left:auto;min-width:20px;height:20px;border-radius:10px;background:var(--bad);color:#200a0d;font:700 11px/20px var(--mono);text-align:center;padding:0 6px}
+
+.main{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--hud-line)}
+.main-head{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--hud-line);min-width:0;flex-wrap:wrap;
+  background:linear-gradient(180deg,rgba(14,22,34,.6),rgba(8,12,18,.2))}
+.title h1{margin:0;font:600 13px/1.3 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--hud-ice)}
+.title h1::before{content:"// ";color:var(--hud-dim)}
+.title .sub{display:flex;gap:8px;align-items:center;margin-top:5px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:5px;font:500 10.5px/20px var(--mono);letter-spacing:.08em;text-transform:uppercase;padding:0 7px;border-radius:3px;
+  color:var(--muted);border:1px solid var(--line2);white-space:nowrap}
+.chip.good{background:var(--good-bg);color:var(--good);border-color:transparent}
+.chip.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
+.chip.bad{background:var(--bad-bg);color:#ff9aa1;border-color:transparent}
+.chip.work{background:rgba(111,227,255,.1);color:var(--hud-cyan);border-color:transparent}
+.chip.model{color:var(--opus);border-color:color-mix(in srgb,var(--opus) 45%,transparent)}
+.tools{margin-left:auto;display:flex;border:1px solid var(--line2);border-radius:3px}
+.tool{display:inline-flex;align-items:center;gap:7px;padding:0 12px;min-height:40px;background:none;border:0;border-right:1px solid var(--line);cursor:pointer;color:var(--muted);font-size:13.5px;position:relative}
+.tool:last-child{border-right:0}
+.tool:hover{color:var(--text);background:rgba(255,255,255,.04)}
+.tool.on{color:var(--hud-ice);background:rgba(111,227,255,.09);box-shadow:inset 0 -2px 0 var(--hud-cyan)}
+.tool{width:44px;justify-content:center;padding:0}
+.tool .badge{position:absolute;top:4px;right:3px;min-width:16px;height:16px;line-height:16px;font-size:10px;padding:0 4px;margin:0}
+.tip{position:fixed;z-index:50;pointer-events:none;font:600 10.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--hud-ice);
+  background:rgba(10,16,24,.96);border:1px solid var(--hud-edge2);padding:7px 9px;border-radius:2px;white-space:nowrap;
+  opacity:0;transform:translateY(-3px);transition:opacity .14s var(--ease),transform .14s var(--ease)}
+.tip.on{opacity:1;transform:none}
+.boardph{padding:14px}
+.boardph .bsec{border:1px solid var(--line2);border-radius:2px;padding:10px 12px;margin-bottom:8px;color:var(--muted);font-size:13px}
+.boardph .bsec b{display:block;font:600 10.5px/1.6 var(--mono);letter-spacing:.18em;color:var(--hud-label)}
+
+.convo{flex:1;overflow:auto;padding:18px 22px 26px;display:flex;flex-direction:column;gap:12px;min-width:0;
+  mask-image:linear-gradient(transparent,#000 18px,#000 calc(100% - 18px),transparent)}
+.notice{display:flex;gap:8px;align-items:flex-start;font:500 11px/1.55 var(--mono);letter-spacing:.04em;color:var(--faint)}
+.notice .icon{width:14px;height:14px;margin-top:1px;color:var(--hud-dim)}
+.notice b{color:var(--muted);font-weight:600}
+.who{font:11px var(--mono);letter-spacing:.04em;color:var(--faint);margin-bottom:5px}
+.bubble{background:var(--hud-plate);border:1px solid var(--hud-edge);padding:10px 14px;max-width:640px;position:relative;
+  clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%)}
+.card{background:var(--hud-plate-red);border:1px solid rgba(242,114,122,.42);padding:13px 15px;max-width:640px;position:relative;
+  clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%)}
+.card::before{content:"";position:absolute;inset:0;pointer-events:none;--k:rgba(242,114,122,.85);
+  background:linear-gradient(var(--k),var(--k)) 0 0/14px 1.5px,linear-gradient(var(--k),var(--k)) 0 0/1.5px 14px,
+  linear-gradient(var(--k),var(--k)) 0 100%/14px 1.5px,linear-gradient(var(--k),var(--k)) 0 100%/1.5px 14px,
+  linear-gradient(var(--k),var(--k)) 100% 100%/14px 1.5px,linear-gradient(var(--k),var(--k)) 100% 100%/1.5px 14px;background-repeat:no-repeat}
+.card h3{margin:0 0 4px;font-size:14px;font-weight:600;display:flex;gap:8px;align-items:center}
+.card p{margin:0 0 10px;color:var(--muted);font-size:13px}
+.btn{display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:0 13px;border-radius:3px;border:1px solid var(--line2);background:none;cursor:pointer;font-size:13.5px;transition:background .15s var(--ease),transform .12s var(--ease)}
+.btn:hover{background:rgba(255,255,255,.05)}
+.btn:active{transform:scale(.97)}
+.btn.go{border-color:var(--hud-edge2);color:var(--hud-ice);background:rgba(111,227,255,.08)}
+.composer{border-top:1px solid var(--hud-line);padding:12px 16px;display:flex;gap:10px}
+.composer div{flex:1;border:1px solid var(--hud-edge2);border-radius:2px;padding:10px 12px;color:var(--faint);font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ---------- git pane ---------- */
+.git{display:flex;flex-direction:column;min-width:0;background:linear-gradient(180deg,#0c121a,#090d13)}
+.git-head{display:flex;align-items:center;gap:10px;padding:14px 14px 10px;border-bottom:1px solid var(--hud-line);position:relative}
+.git-head::after{content:"";position:absolute;left:0;bottom:-1px;width:160px;height:1px;background:linear-gradient(90deg,var(--hud-cyan),transparent);opacity:.7}
+.git-head h2{margin:0;font:600 12.5px/1 var(--mono);letter-spacing:.2em;color:var(--hud-ice)}
+.git-head h2::before{content:"// ";color:var(--hud-dim)}
+.git-head .proj{color:var(--faint);font:11px var(--mono)}
+.iconbtn{margin-left:auto;width:40px;height:40px;display:grid;place-items:center;border:1px solid transparent;background:none;border-radius:3px;cursor:pointer;color:var(--muted)}
+.iconbtn:hover{border-color:var(--line2);color:var(--text)}
+.iconbtn+.iconbtn{margin-left:0}
+.spin .icon{animation:spin .6s var(--ease)}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.mainline{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:13px}
+.mainline .branch{display:inline-flex;align-items:center;gap:6px;font:600 12.5px var(--mono);color:var(--hud-ice)}
+.mainline .checked{margin-left:auto;color:var(--faint);font:11px var(--mono)}
+
+.git-body{flex:1;overflow:auto;overflow-x:hidden;padding:4px 0 24px;
+  mask-image:linear-gradient(transparent,#000 14px,#000 calc(100% - 20px),transparent)}
+.sec{border-bottom:1px solid var(--line)}
+.sec-head{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 14px;background:none;border:0;cursor:pointer;text-align:left}
+.sec-head .lbl{font:600 10.5px/1 var(--mono);letter-spacing:.2em;color:var(--hud-label);text-transform:uppercase}
+.sec-head .sum{color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.sec-head .chev{margin-left:auto;color:var(--hud-dim);transition:transform .2s var(--ease)}
+.sec.closed .chev{transform:rotate(-90deg)}
+.sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s var(--ease)}
+.sec.closed .sec-body{grid-template-rows:0fr}
+.sec-body>div{overflow:hidden;min-width:0}
+.sec-inner{padding:0 10px 12px}
+.rule{margin:2px 4px 10px;color:var(--faint);font-size:11.5px;line-height:1.45}
+
+/* PRs */
+.pr{border:1px solid var(--line2);border-radius:2px;margin:0 0 8px;background:rgba(255,255,255,.015);position:relative}
+.pr.you{border-color:rgba(242,114,122,.45);background:var(--hud-plate-red)}
+.pr.you::before{content:"";position:absolute;inset:-1px;pointer-events:none;--k:rgba(242,114,122,.9);
+  background:linear-gradient(var(--k),var(--k)) 0 0/12px 1.5px,linear-gradient(var(--k),var(--k)) 0 0/1.5px 12px,linear-gradient(var(--k),var(--k)) 100% 100%/12px 1.5px,linear-gradient(var(--k),var(--k)) 100% 100%/1.5px 12px;background-repeat:no-repeat}
+.pr-top{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;padding:10px 11px;background:none;border:0;cursor:pointer;text-align:left;min-height:52px}
+.pr-num{font:600 12px var(--mono);color:var(--muted)}
+.pr-title{min-width:0}
+.pr-title b{display:block;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pr-title small{display:flex;gap:6px;align-items:center;color:var(--faint);font-size:11.5px;white-space:nowrap;overflow:hidden}
+.pr-detail{display:grid;grid-template-rows:0fr;transition:grid-template-rows .22s var(--ease)}
+.pr.open .pr-detail{grid-template-rows:1fr}
+.pr-detail>div{overflow:hidden}
+.pr-detail .pad{padding:0 11px 11px}
+.checks{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:3px}
+.checks li{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--muted)}
+.checks .t{margin-left:auto;color:var(--faint);font-size:11px}
+.ready{font-size:12.5px;color:var(--muted);margin:0 0 8px}
+.ready em{font-style:normal;color:var(--text)}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.ok{color:var(--good)} .fail{color:var(--warn)} .runc{color:var(--hud-cyan)}
+
+/* graph */
+.graph{position:relative}
+.graph svg.lanes{position:absolute;left:0;top:0;pointer-events:none}
+.crow{display:grid;grid-template-columns:var(--gw) minmax(0,1fr) auto 46px;align-items:center;gap:8px;height:var(--row);padding-right:4px;cursor:pointer;border-radius:2px;
+  transition:background .12s}
+.crow:hover{background:rgba(111,227,255,.05)}
+.crow.sel{background:rgba(111,227,255,.1);box-shadow:inset 2px 0 0 var(--hud-cyan)}
+.crow .subj{min-width:0;display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;overflow:hidden}
+.crow .subj span.s{overflow:hidden;text-overflow:ellipsis}
+.crow .subj.merge span.s{color:var(--muted)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0 4px 8px;font:11px var(--mono);color:var(--muted)}
+.legend span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.legend i{width:14px;height:2.5px;border-radius:2px;background:var(--c)}
+.legend em{font-style:normal;color:var(--faint)}
+.bchip{flex:none;font:600 10px/16px var(--mono);letter-spacing:.04em;padding:0 5px;border-radius:3px;color:var(--c);border:1px solid color-mix(in srgb,var(--c) 45%,transparent);background:color-mix(in srgb,var(--c) 10%,transparent)}
+.author{display:inline-flex;align-items:center;gap:5px;font:11px var(--mono);color:var(--c,var(--muted));white-space:nowrap}
+.author i{width:7px;height:7px;border-radius:2px;background:var(--c);display:inline-block}
+.author.you i{background:none;border:1.5px solid var(--you);border-radius:50%}
+.time{font:11px var(--mono);color:var(--faint);text-align:right}
+.cgap{display:grid;grid-template-columns:var(--gw) minmax(0,1fr);gap:8px;animation:drop .2s var(--ease)}
+.cgap>svg{height:100%}
+.cdetail{margin:4px 4px 8px 0;border:1px solid var(--hud-edge);background:var(--hud-plate);padding:10px 12px;position:relative;
+  clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%)}
+.cdetail h4{margin:0 0 2px;font-size:13.5px;font-weight:600}
+.cdetail .meta{color:var(--faint);font:11px var(--mono);margin-bottom:8px;display:flex;gap:8px;flex-wrap:wrap}
+.files{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.files li{display:grid;grid-template-columns:minmax(0,1fr) auto 64px;gap:8px;align-items:center;font:12px var(--mono)}
+.files .p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+.files .n{color:var(--faint);font-size:11px}
+.bar{display:flex;height:6px;border-radius:2px;overflow:hidden;background:rgba(255,255,255,.06)}
+.bar .a{background:var(--good)} .bar .d{background:var(--bad);opacity:.8}
+
+/* worktrees */
+.wt{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 6px;border-radius:2px;min-height:48px}
+.wt+.wt{border-top:1px solid var(--line)}
+.wt .nm b{display:block;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wt .nm small{display:block;color:var(--faint);font:11px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wt.gone{opacity:.55}
+.wt .holds{color:var(--warn)}
+.confirm{grid-column:1/-1;border:1px solid rgba(243,185,85,.4);background:var(--warn-bg);padding:9px 11px;border-radius:2px;font-size:12.5px;color:var(--text);
+  animation:drop .2s var(--ease)}
+.confirm p{margin:0 0 8px}
+@keyframes drop{from{opacity:0;transform:translateY(-4px)}}
+
+/* activity */
+.ev{display:grid;grid-template-columns:20px minmax(0,1fr) 46px;gap:8px;align-items:start;padding:7px 4px;border-radius:2px}
+.ev+.ev{border-top:1px solid var(--line)}
+.ev .icon{margin-top:2px}
+.ev .tx{font-size:13px;min-width:0}
+.ev .tx small{display:flex;gap:6px;align-items:center;color:var(--faint);font:11px var(--mono);margin-top:1px;flex-wrap:wrap}
+.woke{display:inline-flex;align-items:center;gap:4px;color:var(--hud-cyan)}
+.woke .icon{width:12px;height:12px;margin:0}
+.ev.new{animation:arrive .28s var(--ease)}
+@keyframes arrive{from{opacity:0;transform:translateY(-6px) scale(.98);filter:blur(2px)}}
+.more{display:flex;justify-content:center;margin-top:6px}
+
+.who-you{color:var(--you);font-weight:600}
+
+@media (max-width:1180px){.app{grid-template-columns:minmax(0,1fr) minmax(0,420px)}.side{display:none}}
+@media (max-width:780px){.app{grid-template-columns:minmax(0,1fr)}.main{display:none}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-6 4-11.3 8.6"/></symbol>
+  <symbol id="i-pr" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a3 3 0 0 0-3-3h-4M13 3.5 10.5 6 13 8.5"/></symbol>
+  <symbol id="i-merge" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="13" r="2"/><path d="M6 7v10M6 7c0 4 4 6 10 6"/></symbol>
+  <symbol id="i-push" viewBox="0 0 24 24"><path d="M12 19V6M7 11l5-5 5 5M5 20h14"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></symbol>
+  <symbol id="i-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-wake" viewBox="0 0 24 24"><path d="M13 3 5 14h6l-1 7 8-11h-6z"/></symbol>
+  <symbol id="i-run" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" stroke-dasharray="4 3"/></symbol>
+  <symbol id="i-git" viewBox="0 0 24 24"><circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="12" r="2"/><path d="M7 8v8M9 6.5c4 .5 6 2 7 4"/></symbol>
+  <symbol id="i-handoff" viewBox="0 0 24 24"><path d="M4 12h12M12 7l5 5-5 5M20 5v14"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M9.5 5v14M15 5v14"/></symbol>
+  <symbol id="i-page" viewBox="0 0 24 24"><path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4M10 12h5M10 15.5h5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 13 6.5 5.5h11L20 13v5.5H4zM4 13h5l1 2h4l1-2h5"/></symbol>
+  <symbol id="i-robot" viewBox="0 0 24 24"><rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 8V5M9 13h.01M15 13h.01"/></symbol>
+  <symbol id="i-crux" viewBox="0 0 24 24"><path d="M12 21v-8M12 13 6 4M12 13l6-9M12 13V4"/></symbol>
+</svg>
+
+<div class="app">
+  <!-- sidebar (as today) -->
+  <aside class="side">
+    <div class="brand"><svg class="icon" style="color:var(--hud-cyan)"><use href="#i-crux"/></svg>Crux Hub</div>
+    <div class="thread"><div class="ava" style="--c:var(--bad)"><svg class="icon"><use href="#i-inbox"/></svg></div><div><b>Needs you</b><small>2 waiting for your call</small></div><span class="count">2</span></div>
+    <div class="thread on"><div class="ava" style="--c:var(--opus)"><svg class="icon"><use href="#i-robot"/></svg></div><div><b>Orchestrator · #2</b><small>Rebased elevation and offline-maps</small></div></div>
+    <div class="side-label">AGENTS</div>
+    <div class="thread"><div class="ava" style="--c:var(--sonnet)"><svg class="icon"><use href="#i-robot"/></svg></div><div><b>elevation</b><small>PR #74 ready for review</small></div></div>
+    <div class="thread"><div class="ava" style="--c:var(--opus)"><svg class="icon"><use href="#i-robot"/></svg></div><div><b>offline-maps</b><small>On it: fixing tiles test</small></div></div>
+  </aside>
+
+  <!-- orchestrator thread -->
+  <main class="main">
+    <div class="main-head">
+      <div class="title">
+        <h1>Orchestrator</h1>
+        <div class="sub"><span class="chip good">orchestrator-2 · idle</span><span class="chip model">Opus 5.5 · high</span><span style="color:var(--muted);font-size:13px">38% context</span></div>
+      </div>
+      <div class="tools">
+        <button class="tool" data-tip="Hand off"><svg class="icon"><use href="#i-handoff"/></svg></button>
+        <button class="tool" data-tip="Phone notifications"><svg class="icon"><use href="#i-bell"/></svg></button>
+        <button class="tool on" id="gitBtn" data-tip="Git" data-panel="git"><svg class="icon"><use href="#i-git"/></svg><span class="count badge">1</span></button>
+        <button class="tool" id="boardBtn" data-tip="Board" data-panel="board"><svg class="icon"><use href="#i-board"/></svg></button>
+        <button class="tool" data-tip="All decisions (new tab)"><svg class="icon"><use href="#i-page"/></svg></button>
+      </div>
+    </div>
+    <div class="convo">
+      <div class="notice"><svg class="icon"><use href="#i-x"/></svg><span><b>GitHub · 8:06</b> · CI failed on #75 (offline-maps) · tiles.test · sent to orchestrator</span></div>
+      <div><div class="who">orchestrator-2 · 8:06 AM</div>
+        <div class="bubble">CI failed on #75: tiles.test still expects 256 px tiles, and offline-maps moved to 512. Sent it back to offline-maps to update the fixture.</div></div>
+      <div class="notice"><svg class="icon"><use href="#i-merge"/></svg><span><b>GitHub · 8:12</b> · You merged #72 (gpx-import) into main · sent to orchestrator</span></div>
+      <div><div class="who">orchestrator-2 · 8:13 AM</div>
+        <div class="bubble">Saw your merge of #72. Retired gpx-import and removed its worktree (fully merged). Rebased elevation and offline-maps onto main; both clean.</div></div>
+      <div class="card">
+        <h3>Merge PR #74? <span class="chip bad">open</span></h3>
+        <p>elevation · Gain per section within 4% of a watch. CI passing; ready per elevation's last summary.</p>
+        <div class="acts"><button class="btn go"><svg class="icon"><use href="#i-check"/></svg>Yes, merge</button><button class="btn">Not yet</button></div>
+      </div>
+    </div>
+    <div class="composer"><div>Message the orchestrator. Short replies like "yes" answer the open card.</div></div>
+  </main>
+
+  <!-- the new git pane -->
+  <section class="git" aria-label="Side panel">
+   <div id="pGit" style="display:contents">
+    <div class="git-head">
+      <h2>GIT</h2><span class="proj">trailhead</span>
+      <button class="iconbtn" id="refresh" aria-label="Check GitHub now"><svg class="icon"><use href="#i-refresh"/></svg></button>
+      <button class="iconbtn" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="mainline">
+      <span class="branch"><svg class="icon"><use href="#i-branch"/></svg>main</span>
+      <span class="chip good">clean</span><span class="chip good">up to date with GitHub</span>
+      <span class="checked" id="checked">checked 40 s ago</span>
+    </div>
+
+    <div class="git-body" id="body">
+      <!-- PRs -->
+      <div class="sec" id="secPR">
+        <button class="sec-head"><span class="lbl">Pull requests</span><span class="sum" id="prSum"></span><svg class="icon chev"><use href="#i-chev"/></svg></button>
+        <div class="sec-body"><div><div class="sec-inner" id="prs"></div></div></div>
+      </div>
+      <!-- graph -->
+      <div class="sec" id="secGraph">
+        <button class="sec-head"><span class="lbl">Branches</span><span class="sum">main + 4 branches</span><svg class="icon chev"><use href="#i-chev"/></svg></button>
+        <div class="sec-body"><div><div class="sec-inner"><div id="legend"></div><div class="graph" id="graph"></div></div></div></div>
+      </div>
+      <!-- worktrees -->
+      <div class="sec closed" id="secWT">
+        <button class="sec-head"><span class="lbl">Worktrees</span><span class="sum" id="wtSum"></span><svg class="icon chev"><use href="#i-chev"/></svg></button>
+        <div class="sec-body"><div><div class="sec-inner" id="wts"></div></div></div>
+      </div>
+      <!-- activity -->
+      <div class="sec" id="secAct">
+        <button class="sec-head"><span class="lbl">GitHub activity</span><span class="sum">every 90 s</span><svg class="icon chev"><use href="#i-chev"/></svg></button>
+        <div class="sec-body"><div><div class="sec-inner">
+          <div class="rule"><span class="woke"><svg class="icon"><use href="#i-wake"/></svg></span> wakes the orchestrator: CI failure, a push or merge to main from outside the hub, a PR merged or closed outside the hub.</div>
+          <div id="acts"></div>
+          <div class="more"><button class="btn">Show older</button></div>
+        </div></div></div>
+      </div>
+    </div>
+   </div>
+   <div id="pBoard" style="display:none">
+    <div class="git-head"><h2>BOARD</h2><span class="proj">memory</span><button class="iconbtn" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="boardph">
+      <div class="bsec"><b>WAITING FOR YOUR CALL · 1</b>D0004 · How are offline maps stored on the phone?</div>
+      <div class="bsec"><b>DECISIONS · 4</b>Folded until opened</div>
+      <div class="bsec"><b>REQUIREMENTS · 6</b>Folded until opened</div>
+      <div class="bsec"><b>HANDOFFS · 2</b>Folded until opened</div>
+      <p style="color:var(--faint);font:11px var(--mono)">The Board as it is today. Git and Board share this one panel: opening one closes the other.</p>
+    </div>
+   </div>
+  </section>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const ic = (id, cls = '') => `<svg class="icon ${cls}"><use href="#i-${id}"/></svg>`;
+const AG = { you: 'var(--you)', elevation: 'var(--sonnet)', 'offline-maps': 'var(--opus)', 'gpx-import': 'var(--haiku)', orchestrator: 'var(--accent)', 'route-share': 'var(--fable)' };
+const author = a => `<span class="author${a === 'you' ? ' you' : ''}" style="--c:${AG[a]}"><i></i>${a}</span>`;
+
+/* ---------- pull requests ---------- */
+const PRS = [
+  { n: 74, title: 'Elevation gain per section', branch: 'feat/elevation', by: 'elevation', ci: 'pass', you: true,
+    checks: [['build', 'pass', '1m 12s'], ['lint', 'pass', '18s'], ['unit tests', 'pass', '2m 40s']],
+    ready: '<em>Ready</em> per elevation\'s last summary. Waiting on your yes to merge.' },
+  { n: 75, title: 'Offline maps: one vector file per region', branch: 'feat/offline-vector', by: 'offline-maps', ci: 'fail',
+    checks: [['build', 'pass', '1m 20s'], ['lint', 'pass', '16s'], ['tiles.test', 'fail', '44s']],
+    ready: '<em>Not ready</em>: sent to the orchestrator 8:06, back with offline-maps.' },
+  { n: 73, title: 'Decision records (rolling)', branch: 'docs/decisions', by: 'orchestrator', ci: 'run',
+    checks: [['build pages', 'run', 'running']], ready: 'Docs only. D0004 added 7:51.' }
+];
+const ciIcon = c => c === 'pass' ? ic('check', 'ok') : c === 'fail' ? ic('x', 'fail') : ic('run', 'runc');
+const ciChip = c => c === 'pass' ? '<span class="chip good">passing</span>' : c === 'fail' ? '<span class="chip warn">CI failed</span>' : '<span class="chip work">running</span>';
+function renderPRs() {
+  $('#prSum').textContent = '3 open · 1 needs you';
+  $('#prs').innerHTML = PRS.map(p => `
+    <div class="pr${p.you ? ' you' : ''}" data-pr="${p.n}">
+      <button class="pr-top"><span class="pr-num">#${p.n}</span>
+        <span class="pr-title"><b>${p.title}</b><small>${author(p.by)}<span>·</span><span class="mono">${p.branch}</span></small></span>
+        ${p.you ? '<span class="chip bad">your call</span>' : ciChip(p.ci)}</button>
+      <div class="pr-detail"><div><div class="pad">
+        <ul class="checks">${p.checks.map(c => `<li>${ciIcon(c[1])}${c[0]}<span class="t">${c[2]}</span></li>`).join('')}</ul>
+        <p class="ready">${p.ready}</p>
+        <div class="acts">${p.you ? `<button class="btn go">${ic('check')}Yes, merge</button><button class="btn">Not yet</button>` : ''}
+          ${p.ci === 'fail' ? `<button class="btn">Open thread</button>` : ''}<button class="btn">On GitHub</button></div>
+      </div></div></div>
+    </div>`).join('');
+  document.querySelectorAll('.pr-top').forEach(b => b.onclick = () => b.parentElement.classList.toggle('open'));
+  document.querySelector('.pr.you').classList.add('open');
+}
+
+/* ---------- commit graph ---------- */
+const LANES = [
+  { name: 'main', c: 'var(--hud-ice)' },
+  { name: 'feat/elevation', c: 'var(--sonnet)' },
+  { name: 'feat/offline-vector', c: 'var(--opus)' },
+  { name: 'feat/gpx-import', c: 'var(--haiku)', note: 'merged' },
+  { name: 'docs/decisions', c: 'var(--accent)' }
+];
+const C = [
+  { id: 'm4', lane: 0, p: ['m3', 'g2'], s: 'Merge #72: GPX tracks and waypoints', by: 'you', t: '8:12', ci: 'pass', tip: 'main', merge: true,
+    files: [['src/import/gpx.js', 184, 0], ['src/import/waypoints.js', 62, 4], ['test/gpx.test.js', 97, 0]] },
+  { id: 'o3', lane: 2, p: ['o2'], s: 'Write one vector file per region', by: 'offline-maps', t: '8:05', ci: 'fail', tip: 'feat/offline-vector',
+    files: [['src/maps/region-writer.js', 141, 22], ['src/maps/tiles.js', 12, 9], ['test/tiles.test.js', 3, 3]] },
+  { id: 'e3', lane: 1, p: ['e2'], s: 'Gain per section within 4%', by: 'elevation', t: '7:58', ci: 'pass', tip: 'feat/elevation',
+    files: [['src/elevation/gain.js', 88, 31], ['test/gain.test.js', 54, 2]] },
+  { id: 'd2', lane: 4, p: ['d1'], s: 'Record D0004: offline storage', by: 'orchestrator', t: '7:51', ci: 'run', tip: 'docs/decisions',
+    files: [['.decisions/0004-offline-storage.json', 46, 0], ['.decisions/0004-offline-storage.md', 39, 0]] },
+  { id: 'g2', lane: 3, p: ['g1'], s: 'Keep waypoint names in Unicode', by: 'gpx-import', t: '7:40', tip: 'feat/gpx-import · merged',
+    files: [['src/import/waypoints.js', 18, 6]] },
+  { id: 'o2', lane: 2, p: ['o1'], s: 'Region bounds from the route', by: 'offline-maps', t: '7:31', files: [['src/maps/bounds.js', 71, 0]] },
+  { id: 'm3', lane: 0, p: ['m2'], s: 'Map style: higher-contrast trails', by: 'you', t: '7:20', files: [['styles/trail.json', 14, 11]] },
+  { id: 'e2', lane: 1, p: ['e1'], s: 'Smooth elevation samples', by: 'elevation', t: '7:12', files: [['src/elevation/smooth.js', 49, 0]] },
+  { id: 'o1', lane: 2, p: ['m2'], s: 'Storage interface for map regions', by: 'offline-maps', t: '7:02', files: [['src/maps/store.js', 66, 0]] },
+  { id: 'g1', lane: 3, p: ['m2'], s: 'Parse GPX tracks', by: 'gpx-import', t: '6:55', files: [['src/import/gpx.js', 166, 0]] },
+  { id: 'd1', lane: 4, p: ['m1'], s: 'Record D0003: follow-up routing', by: 'orchestrator', t: 'Mon', files: [['.decisions/0003-follow-ups.md', 31, 0]] },
+  { id: 'e1', lane: 1, p: ['m2'], s: 'Elevation from DEM tiles', by: 'elevation', t: 'Mon', files: [['src/elevation/dem.js', 120, 0]] },
+  { id: 'm2', lane: 0, p: ['m1'], s: 'Merge #70: route list', by: 'you', t: 'Mon', merge: true, files: [['src/routes/list.js', 77, 12]] },
+  { id: 'm1', lane: 0, p: [], s: 'Trail search by name', by: 'you', t: 'Sun', files: [['src/search.js', 58, 3]] }
+];
+const ROW = 32, LX = l => 11 + l * 13, GW = LX(LANES.length - 1) + 12;
+let sel = null;
+function renderGraph() {
+  const g = $('#graph'); g.style.setProperty('--gw', GW + 'px');
+  const idx = Object.fromEntries(C.map((c, i) => [c.id, i]));
+  const Y = i => i * ROW + ROW / 2, R = 13;
+  let paths = ''; const verts = [];   // vertical runs: { x, from, to, col } — what crosses a gap opened under a row
+  C.forEach((c, i) => c.p.forEach(pid => {
+    const j = idx[pid]; if (j == null) return;
+    const p = C[j], x1 = LX(c.lane), x2 = LX(p.lane), y1 = Y(i), y2 = Y(j);
+    let d, col;
+    if (c.lane === p.lane) { d = `M${x1} ${y1}V${y2}`; col = LANES[c.lane].c; verts.push({ x: x1, from: y1, to: y2, col }); }
+    else if (c.lane !== 0) { d = `M${x1} ${y1}V${y2 - R}C${x1} ${y2 - R / 3} ${x2} ${y2 - R / 2} ${x2} ${y2}`; col = LANES[c.lane].c; verts.push({ x: x1, from: y1, to: y2 - R, col }); }
+    else { d = `M${x1} ${y1}C${x1} ${y1 + R / 2} ${x2} ${y1 + R / 3} ${x2} ${y1 + R}V${y2}`; col = LANES[p.lane].c; verts.push({ x: x2, from: y1 + R, to: y2, col }); }
+    paths += `<path d="${d}" fill="none" stroke="${col}" stroke-width="2" stroke-opacity=".75" stroke-linecap="round"/>`;
+  }));
+  const dots = C.map((c, i) => c.merge
+    ? `<circle cx="${LX(c.lane)}" cy="${Y(i)}" r="5" fill="#0b1018" stroke="${LANES[c.lane].c}" stroke-width="2"/><circle cx="${LX(c.lane)}" cy="${Y(i)}" r="1.8" fill="${LANES[c.lane].c}"/>`
+    : `<circle cx="${LX(c.lane)}" cy="${Y(i)}" r="4.2" fill="${LANES[c.lane].c}" stroke="#0b1018" stroke-width="2"/>`).join('');
+  const art = paths + dots;
+  const gapLines = i => { const b = (i + 1) * ROW;
+    return verts.filter(v => v.from < b && v.to > b).map(v => `<line x1="${v.x}" x2="${v.x}" y1="0" y2="100%" stroke="${v.col}" stroke-width="2" stroke-opacity=".75"/>`).join(''); };
+  $('#legend').innerHTML = `<div class="legend">${LANES.map(l => `<span style="--c:${l.c}"><i></i>${l.name}${l.note ? ` <em>${l.note}</em>` : ''}</span>`).join('')}</div>`;
+  g.innerHTML = C.map((c, i) => `
+    <div class="crow${sel === c.id ? ' sel' : ''}" data-c="${c.id}">
+      <svg width="${GW}" height="${ROW}" viewBox="0 ${i * ROW} ${GW} ${ROW}">${art}</svg>
+      <span class="subj${c.merge ? ' merge' : ''}"><span class="s">${c.s}</span></span>
+      <span style="display:flex;gap:6px;align-items:center">${c.ci ? ciIcon(c.ci) : ''}${author(c.by)}</span>
+      <span class="time">${c.t}</span>
+    </div>${sel === c.id ? `<div class="cgap"><svg width="${GW}" height="100%">${gapLines(i)}</svg>${detailHTML(c)}</div>` : ''}`).join('');
+  g.querySelectorAll('.crow').forEach(r => r.onclick = () => { sel = sel === r.dataset.c ? null : r.dataset.c; renderGraph(); });
+}
+function detailHTML(c) {
+  const max = Math.max(...c.files.map(f => f[1] + f[2]));
+  return `<div class="cdetail">
+    <h4>${c.s}</h4>
+    <div class="meta"><span>${c.id}a7f${c.lane}c2</span><span>${LANES[c.lane].name}</span><span>${c.by} · ${c.t}</span>${c.ci ? ciChip(c.ci) : ''}</div>
+    <ul class="files">${c.files.map(f => `<li><span class="p">${f[0]}</span><span class="n">+${f[1]} −${f[2]}</span>
+      <span class="bar"><span class="a" style="width:${f[1] / max * 100}%"></span><span class="d" style="width:${f[2] / max * 100}%"></span></span></li>`).join('')}</ul>
+    <div class="acts" style="margin-top:10px"><button class="btn">Show diff</button><button class="btn">On GitHub</button></div>
+  </div>`;
+}
+
+/* ---------- worktrees ---------- */
+const WTS = [
+  { a: 'elevation', b: 'feat/elevation', st: '3 changed files', work: true, age: '2 h', size: '41 MB', chip: '<span class="chip work">working</span>' },
+  { a: 'offline-maps', b: 'feat/offline-vector', st: '2 commits not pushed', work: true, age: '1 h', size: '38 MB', chip: '<span class="chip work">working</span>' },
+  { a: 'decisions', b: 'docs/decisions', st: 'rolling PR #73', age: '9 d', size: '6 MB', chip: '<span class="chip">standing</span>' },
+  { a: 'route-share', b: 'feat/route-share', st: '1 commit not pushed', holds: true, age: 'retired 2 d ago', size: '37 MB', kept: true },
+  { a: 'gpx-import', b: 'feat/gpx-import', st: 'removed at retire · merged in #72', gone: true, age: '8:13' }
+];
+function renderWTs() {
+  $('#wtSum').textContent = '4 · 1 kept with unpushed work';
+  $('#wts').innerHTML = WTS.map((w, i) => `
+    <div class="wt${w.gone ? ' gone' : ''}" data-i="${i}">
+      <span style="color:${AG[w.a] || 'var(--accent)'}">${ic('folder')}</span>
+      <span class="nm"><b>${w.a}${w.kept ? ' <span class="chip warn" style="margin-left:4px">kept</span>' : ''}</b>
+        <small><span${w.holds ? ' class="holds"' : ''}>${w.st}</span> · ${w.b} · ${w.age}${w.size ? ' · ' + w.size : ''}</small></span>
+      <span>${w.kept ? '<button class="btn" data-del>Delete</button>' : (w.chip || '')}</span>
+    </div>`).join('');
+  $('#wts').querySelector('[data-del]').onclick = e => {
+    const row = e.target.closest('.wt');
+    if (row.querySelector('.confirm')) return;
+    row.insertAdjacentHTML('beforeend', `<div class="confirm"><p>Deleting loses 1 commit that is only here: "Share a route as a link" (route-share, 2 days ago).</p>
+      <div class="acts"><button class="btn" data-ok>Delete anyway</button><button class="btn" data-give>Give to a worker</button><button class="btn" data-no>Keep</button></div></div>`);
+    row.querySelector('[data-no]').onclick = () => row.querySelector('.confirm').remove();
+  };
+}
+
+/* ---------- activity ---------- */
+const ACTS = [
+  { i: 'merge', who: 'you', tx: 'merged <b>#72</b> gpx-import into main', t: '8:12', woke: true },
+  { i: 'x', cls: 'fail', who: 'CI', tx: 'failed on <b>#75</b> offline-maps · tiles.test', t: '8:06', woke: true },
+  { i: 'push', who: 'offline-maps', tx: 'pushed 2 commits to feat/offline-vector', t: '8:05' },
+  { i: 'push', who: 'elevation', tx: 'pushed 1 commit to feat/elevation', t: '7:58' },
+  { i: 'pr', who: 'elevation', tx: 'opened <b>#74</b> Elevation gain per section', t: '7:57' },
+  { i: 'push', who: 'you', tx: 'pushed 1 commit to main', t: '7:20', woke: true },
+  { i: 'check', cls: 'ok', who: 'CI', tx: 'passed on main', t: '7:22' }
+];
+const evHTML = (a, isNew) => `<div class="ev${isNew ? ' new' : ''}">
+  <span style="color:${a.cls ? '' : (AG[a.who] || 'var(--muted)')}">${ic(a.i, a.cls || '')}</span>
+  <span class="tx"><span class="${a.who === 'you' ? 'who-you' : ''}">${a.who === 'you' ? 'You' : a.who}</span> ${a.tx}
+    ${a.woke ? `<small><span class="woke">${ic('wake')}woke the orchestrator</span></small>` : ''}</span>
+  <span class="time">${a.t}</span></div>`;
+function renderActs() { $('#acts').innerHTML = ACTS.map(a => evHTML(a)).join(''); }
+
+/* ---------- sections, refresh, a live arrival ---------- */
+document.querySelectorAll('.sec-head').forEach(h => h.onclick = () => h.parentElement.classList.toggle('closed'));
+let secs = 40;
+const tick = () => { $('#checked').textContent = secs < 5 ? 'checked just now' : `checked ${secs} s ago`; };
+setInterval(() => { secs++; tick(); }, 1000);
+$('#refresh').onclick = e => {
+  const b = e.currentTarget; b.classList.remove('spin'); void b.offsetWidth; b.classList.add('spin');
+  secs = 0; tick();
+};
+setTimeout(() => {
+  secs = 0; tick();
+  $('#acts').insertAdjacentHTML('afterbegin', evHTML({ i: 'push', who: 'offline-maps', tx: 'pushed 1 commit to feat/offline-vector', t: '8:21' }, true));
+  const last = $('#acts').lastElementChild; last && last.remove();
+}, 7000);
+
+renderPRs(); renderGraph(); renderWTs(); renderActs();
+
+/* ---------- one side panel: Git or Board ---------- */
+let panel = 'git';
+const setPanel = v => {
+  panel = panel === v ? null : v;
+  $('#pGit').style.display = panel === 'git' ? 'contents' : 'none';
+  $('#pBoard').style.display = panel === 'board' ? 'block' : 'none';
+  $('.git').style.display = panel ? '' : 'none';
+  $('.app').style.gridTemplateColumns = panel ? '' : (innerWidth > 1180 ? '248px minmax(0,1fr)' : 'minmax(0,1fr)');
+  $('#gitBtn').classList.toggle('on', panel === 'git'); $('#boardBtn').classList.toggle('on', panel === 'board');
+};
+document.querySelectorAll('[data-panel]').forEach(b => b.addEventListener('click', () => setPanel(b.dataset.panel)));
+document.querySelectorAll('.git .iconbtn[aria-label="Close"]').forEach(b => b.onclick = () => setPanel(panel));
+
+/* ---------- styled hover labels (keyboard focus too; long-press on touch) ---------- */
+const tip = $('#tip'); let tipT;
+const showTip = el => { tip.textContent = el.dataset.tip; const r = el.getBoundingClientRect();
+  tip.classList.add('on'); const w = tip.offsetWidth;
+  tip.style.left = Math.max(6, Math.min(innerWidth - w - 6, r.left + r.width / 2 - w / 2)) + 'px'; tip.style.top = (r.bottom + 6) + 'px'; };
+const hideTip = () => { clearTimeout(tipT); tip.classList.remove('on'); };
+document.querySelectorAll('[data-tip]').forEach(el => {
+  el.setAttribute('aria-label', el.dataset.tip);
+  el.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') { clearTimeout(tipT); tipT = setTimeout(() => showTip(el), 250); } });
+  el.addEventListener('pointerleave', hideTip);
+  el.addEventListener('focus', () => showTip(el)); el.addEventListener('blur', hideTip);
+  el.addEventListener('touchstart', () => { tipT = setTimeout(() => showTip(el), 450); }, { passive: true });
+  el.addEventListener('touchend', () => setTimeout(hideTip, 900));
+});
+</script>
+</body>
+</html>
