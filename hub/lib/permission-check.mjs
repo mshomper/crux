@@ -1,7 +1,7 @@
 // The one-shot permission check (decision 66, made plain again by decision 73).
 //
 // For a worker's permission request the hub's own matcher could not settle, ONE model call answers allow, deny or escalate (to
-// the human): the same three answers the orchestrator has, from the same message and the same rules. No tools, no memory, one
+// the orchestrator first, then the human; decision 88): the same three answers the orchestrator has, from the same message and the same rules. No tools, no memory, one
 // turn: it sees the project's facts, the answering instructions, the rules entry (R005) and the one request. The reply must
 // parse as {answer, reason}; anything else is "no valid answer" and the hub falls back (hub.mjs). Nothing the model says is
 // turned into something else by code: no allow is held back, there is no "consult" answer. The text of a script the command runs

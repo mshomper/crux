@@ -337,21 +337,79 @@ test('on: deny: the worker sees the reason, and the orchestrator is told at its 
   assert.ok(orch.notes.some(n => /permission check denied builder's Bash request [\w-]+: sed -i s\/a\/b\/ x\.txt \(use Edit instead of sed -i\)\. Already answered/.test(n)), 'a note with the request id rides in front of its next message');
 });
 
-test('on: escalate: a card for you with a phone push, nothing for the orchestrator, and you answer it as before', async () => {
+test('on: escalate (decision 88): the orchestrator gets an answerable request with the check\'s reason; no card for you yet', async () => {
   const { hub, p, orch, w } = setup({ replies: [{ answer: 'escalate', reason: 'would push to main' }] });
   const pending = ask(hub, p, w, 'node scripts/release.mjs');
   const id = last(p, 'approval').approval;
   await settle();
-  const esc = last(p, 'approval_escalated');
-  assert.deepEqual([esc.approval, esc.by, esc.reason], [id, CHECK_NAME, 'would push to main']);
+  assert.equal(p.log.ofType('approval_escalated').length, 0, 'no card for you');
+  assert.equal(sent.length, 1, 'one message, to the orchestrator');
+  assert.equal(sent[0][0], orch.name);
+  assert.ok(sent[0][1].includes(`[Permission request ${id}]`), 'answerable: it carries the request id');
+  assert.match(sent[0][1], /The permission check was not sure: would push to main/);
   const line = last(p, 'permission_answer');
-  assert.deepEqual([line.answer, line.by, line.model], ['escalate', CHECK_NAME, CHECK_MODEL]);
+  assert.deepEqual([line.answer, line.by, line.reason], ['consult', CHECK_NAME, 'The permission check was not sure: would push to main']);
+  assert.equal(hub.approvals.get(id).routedTo, orch.name);
+  assert.match(hub.answerPermission(p, orch, id, 'allow', 'fine here'), /Allowed/);
+  assert.equal((await pending).behavior, 'allow');
+  assert.equal(p.log.ofType('approval_escalated').length, 0);
+});
+
+test('on: escalate, then the orchestrator escalates: a card for you with a phone push', async () => {
+  const { hub, p, orch, w } = setup({ replies: [{ answer: 'escalate', reason: 'would push to main' }] });
+  const pending = ask(hub, p, w, 'node scripts/release.mjs');
+  const id = last(p, 'approval').approval;
+  await settle();
+  hub.answerPermission(p, orch, id, 'escalate', 'not mine to call');
+  const esc = last(p, 'approval_escalated');
+  assert.deepEqual([esc.approval, esc.by], [id, orch.name]);
   assert.deepEqual(cardsFor({ ...esc, project: 'proj' }).map(c => c.card), [`approval:${id}`]);
-  // No message at all for it: a note without a request id cannot be answered, and the request is already with you.
-  assert.equal((orch.notes || []).length, 0, 'no id-less note for the orchestrator');
-  assert.equal(sent.length, 0, 'and no request message either');
   hub.answerApproval(id, true);
   assert.equal((await pending).behavior, 'allow');
+});
+
+test('on: escalate with no orchestrator running: a card for you with the check\'s reason', async () => {
+  const none = setup({ orchestrator: false, replies: [{ answer: 'escalate', reason: 'would push to main' }] });
+  const pending = ask(none.hub, none.p, none.w, 'node scripts/release.mjs');
+  const id = last(none.p, 'approval').approval;
+  await settle();
+  const esc = last(none.p, 'approval_escalated');
+  assert.equal(esc.approval, id);
+  assert.match(esc.reason, /not sure: would push to main.*no orchestrator is running/);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(cardsFor({ ...esc, project: 'proj' }).map(c => c.card), [`approval:${id}`]);
+  none.hub.answerApproval(id, true);
+  assert.equal((await pending).behavior, 'allow');
+});
+
+test('on: escalate while the orchestrator waits on a card of its own (R013): straight to you', async () => {
+  const { hub, p, orch, w } = setup({ replies: [{ answer: 'escalate', reason: 'would push to main' }] });
+  ask(hub, p, orch, 'gh pr merge 5 --merge');
+  sent.length = 0;
+  ask(hub, p, w, 'node scripts/release.mjs');
+  const id = last(p, 'approval').approval;
+  await settle();
+  assert.equal(sent.length, 0, 'the orchestrator is sent nothing');
+  assert.equal(last(p, 'approval_escalated').approval, id, 'a card for you');
+});
+
+test('on: escalate, and the orchestrator does not answer: a card for you at the original 5 minutes (R014)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, p, orch, w } = setup({ replies: [{ answer: 'escalate', reason: 'would push to main' }] });
+  const pending = ask(hub, p, w, 'node scripts/release.mjs');
+  const id = last(p, 'approval').approval;
+  t.mock.timers.tick(200_000);
+  await settle();
+  assert.equal(sent.length, 1, 'with the orchestrator by now');
+  t.mock.timers.tick(99_000);
+  assert.equal(p.log.ofType('approval_escalated').length, 0);
+  t.mock.timers.tick(1_000);
+  const esc = last(p, 'approval_escalated');
+  assert.deepEqual([esc.approval, esc.by], [id, 'hub']);
+  assert.match(esc.reason, /5 minutes/);
+  assert.match(hub.answerPermission(p, orch, id, 'allow', 'late'), /already with/);
+  hub.answerApproval(id, false);
+  assert.equal((await pending).behavior, 'deny');
 });
 
 test('on: a goal the orchestrator updated is the one the check reads', async () => {
