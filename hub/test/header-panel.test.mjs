@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { placeTip, HudTip, TIP_HOVER_MS, TIP_PRESS_MS, TIP_TOUCH_HIDE_MS } from '../public/tip.js';
+import { placeTip, HudTip, TIP_HOVER_MS, TIP_PRESS_MS, TIP_TOUCH_HIDE_MS, TIP_CLICK_GUARD_MS } from '../public/tip.js';
 import { togglePanel, normalizePanel, panelHidden, PANELS } from '../public/side-panel.js';
 import { mergeQuestion, mergeQuestionCount } from '../public/merge-question.js';
 import { mergeQuestion as fromMergePass } from '../lib/merge-pass.mjs';
@@ -71,6 +71,33 @@ test('a touch long-press shows it after 450 ms, hides it after the finger lifts,
   const t = stage(), c = t.button();
   t.fire('touchstart', c, { pointerType: 'touch' }); t.fire('touchend', c, { pointerType: 'touch' }); t.run(1000);
   assert.equal(t.on(), false, 'a quick tap never shows it');
+});
+
+test('a long-press that no click follows does not swallow the next real tap', () => {
+  // the finger lifts and no click comes (a context menu opened): after the guard time the next click goes through
+  const s = stage(), b = s.button('Git');
+  s.fire('touchstart', b, { pointerType: 'touch' }); s.run(TIP_PRESS_MS); s.fire('touchend', b, { pointerType: 'touch' });
+  assert.equal(s.timers.at(-1).ms, TIP_CLICK_GUARD_MS);
+  s.run(TIP_CLICK_GUARD_MS);
+  assert.equal(s.fire('click', b).prevented, false);
+  // a new touch starts clean even before the guard has run out
+  const t = stage(), c = t.button('Git');
+  t.fire('touchstart', c, { pointerType: 'touch' }); t.run(TIP_PRESS_MS); t.fire('touchend', c, { pointerType: 'touch' });
+  t.fire('touchstart', c, { pointerType: 'touch' }); t.fire('touchend', c, { pointerType: 'touch' });
+  assert.equal(t.fire('click', c).prevented, false, 'the second, quick tap is a real tap');
+  // the finger moved after the press: nothing is swallowed
+  const u = stage(), d = u.button('Git');
+  u.fire('touchstart', d, { pointerType: 'touch' }); u.run(TIP_PRESS_MS); u.fire('touchmove', d, { pointerType: 'touch' });
+  assert.equal(u.fire('click', d).prevented, false);
+});
+
+test('Pin and Close column carry the styled tip too, with no native title', () => {
+  for (const cls of ['c-pin', 'c-close']) {
+    const t = new RegExp(`<button[^>]*class="[^"]*\\b${cls}\\b[^"]*"[^>]*>`).exec(HTML)?.[0] || '';
+    assert.ok(!/\stitle=/.test(t), cls);
+  }
+  assert.match(/<button[^>]*c-close[^>]*>/.exec(HTML)[0], /data-tip="Close this column"/);
+  assert.match(readFileSync(new URL('../public/conversation.js', import.meta.url), 'utf8'), /b\.dataset\.tip = tip;/, 'the pin sets its tip as data-tip');
 });
 
 test('the tip text is read when it is shown, so a button whose tip changes shows the current one', () => {

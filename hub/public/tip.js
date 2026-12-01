@@ -2,7 +2,7 @@
 //   - mouse: after 250 ms of hovering; keyboard: at once on focus; touch: on a 450 ms long-press (the press then does not click).
 //   - under the button, kept inside the window; motion under 300 ms, none under Reduce Motion (tip.css).
 // The label text is read when it is shown, so a button whose tip changes (the bell) always shows its current one.
-export const TIP_HOVER_MS = 250, TIP_PRESS_MS = 450, TIP_TOUCH_HIDE_MS = 900, TIP_GAP = 6, TIP_EDGE = 6;
+export const TIP_HOVER_MS = 250, TIP_PRESS_MS = 450, TIP_TOUCH_HIDE_MS = 900, TIP_CLICK_GUARD_MS = 400, TIP_GAP = 6, TIP_EDGE = 6;
 
 // Where the tip goes: centred under the button, clamped inside the window; above the button when there is no room below.
 // rect: the button's box; width, height: the tip's; vw, vh: the window's.
@@ -30,16 +30,23 @@ export class HudTip {
     on('focusin', e => { const t = tipOf(e); if (t && t.matches?.(':focus-visible')) this.show(t); });
     on('focusout', () => this.hide());
     on('pointerdown', e => { if (e.pointerType === 'mouse') this.hide(); });
-    on('touchstart', e => { const t = tipOf(e); if (t) this.later(t, TIP_PRESS_MS, true); }, { passive: true });
-    for (const ev of ['touchmove', 'touchcancel']) on(ev, () => this.hide(), { passive: true });
-    on('touchend', () => { if (this.el.classList.contains('on')) this.timer = timers.setTimeout(() => this.hide(), TIP_TOUCH_HIDE_MS); else this.clear(); }, { passive: true });
+    // A new touch always starts clean: a long-press that was never followed by a click (a context menu, a finger that moved) must not
+    // swallow the next real tap.
+    on('touchstart', e => { this.dropPress(); const t = tipOf(e); if (t) this.later(t, TIP_PRESS_MS, true); }, { passive: true });
+    for (const ev of ['touchmove', 'touchcancel']) on(ev, () => { this.hide(); this.dropPress(); }, { passive: true });
+    on('touchend', () => {
+      if (this.el.classList.contains('on')) this.timer = timers.setTimeout(() => this.hide(), TIP_TOUCH_HIDE_MS); else this.clear();
+      // The click that follows a long-press comes right after the finger lifts; if none has by then, none is coming.
+      if (this.pressed) { this.guard = timers.setTimeout(() => { this.guard = null; this.pressed = false; }, TIP_CLICK_GUARD_MS); }
+    }, { passive: true });
     // A long-press that showed the tip is not also a tap on the button.
-    on('click', e => { if (this.pressed && tipOf(e)) { e.preventDefault(); e.stopPropagation(); } this.pressed = false; }, true);
+    on('click', e => { if (this.pressed && tipOf(e)) { e.preventDefault(); e.stopPropagation(); } this.dropPress(); }, true);
     on('keydown', e => { if (e.key === 'Escape') this.hide(); });
     on('scroll', () => this.hide(), true);
     win.addEventListener('blur', () => this.hide());
   }
   clear() { if (this.timer) { this.timers.clearTimeout(this.timer); this.timer = null; } }
+  dropPress() { this.pressed = false; if (this.guard) { this.timers.clearTimeout(this.guard); this.guard = null; } }
   later(target, ms, press = false) { this.clear(); this.timer = this.timers.setTimeout(() => { this.timer = null; this.show(target); this.pressed = press; }, ms); }
   show(target) {
     this.clear();
