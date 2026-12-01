@@ -37,8 +37,9 @@ export function initPhone({ button, view, openCard, post: act = post }) {
     let on = false;
     if (sub && Notification.permission === 'granted') on = (await post('/api/push/status', { endpoint: sub.endpoint }).catch(() => ({}))).subscribed;
     button.classList.toggle('on', !!on);
-    button.title = on ? 'Notifications are on for this device' : 'Get a notification here when a card needs you';
-    button.setAttribute('aria-label', button.title);
+    // The styled label (tip.js reads data-tip when it shows); no native title.
+    button.dataset.tip = on ? 'Notifications are on for this device' : 'Get a notification here when a card needs you';
+    button.setAttribute('aria-label', button.dataset.tip);
   }
 
   button.addEventListener('click', async () => {

@@ -47,7 +47,7 @@ label{display:grid;gap:5px;font-size:13px;color:var(--muted);margin-bottom:12px}
 .app{display:grid;grid-template-columns:var(--side-w,268px) minmax(0,1fr);height:100vh;height:100dvh;overflow:hidden;overflow:clip;
   /* the notch, the rounded corners and the home bar (zero on a desktop) */
   padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
-.app.with-board{grid-template-columns:var(--side-w,268px) minmax(0,1fr) 360px}
+.app.with-board,.app.with-side{grid-template-columns:var(--side-w,268px) minmax(0,1fr) 360px}   /* with-board stays as an alias of with-side */
 /* The seam between the list and the conversation: drag to widen the list (side-width.js); desk with a mouse only. */
 .side-grip{display:none}
 @media (min-width:721px) and (pointer:fine){
@@ -599,19 +599,19 @@ button.mchip:focus-visible{outline:2px solid var(--mh);outline-offset:2px}
 
 /* ---------- narrow screens: one pane at a time ---------- */
 @media (max-width: 1100px){
-  .app.with-board{grid-template-columns:var(--side-w,268px) minmax(0,1fr)}
+  .app.with-board,.app.with-side{grid-template-columns:var(--side-w,268px) minmax(0,1fr)}
   /* over the map strip (z-index 6), so its close button is always reachable; under the open map (40) */
   .board{position:fixed;inset:0 0 0 auto;width:min(380px,100vw);z-index:30;box-shadow:-20px 0 40px rgba(0,0,0,.5)}
 }
 @media (max-width: 720px){
-  .app,.app.with-board{grid-template-columns:minmax(0,1fr)}
+  .app,.app.with-board,.app.with-side{grid-template-columns:minmax(0,1fr)}
   .side{display:none}
   .app.show-side .side{display:flex}
   .app.show-side .cols{display:none}
   .back{display:inline-flex}
   .feed,.composer,.main-head{padding-left:12px;padding-right:12px}
   .board{width:100%;border-left:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
-  #close-board{width:44px;height:44px}
+  #close-board,#close-git{width:44px;height:44px}
   .summary dl{grid-template-columns:minmax(0,1fr)}
   .summary dt{margin-top:4px}
   .head-actions .btn:not(.icon-only){font-size:0;gap:0;padding:7px}
