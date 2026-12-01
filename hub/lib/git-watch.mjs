@@ -18,7 +18,9 @@
 import { join } from 'node:path';
 import { jsonFile } from './safe-json.mjs';
 
-export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000;
+export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
+const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
+const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
 const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
 const KEEP_KEYS = 4000, KEEP_HUBMADE = 200, HUBMADE_MS = 14 * 24 * 3600e3, FEED_SHOWN = 100;
 
@@ -85,7 +87,7 @@ export function parseGitCommand(command) {
       if (rest[i] === 'push') {
         const args = rest.slice(i + 1).filter(w => !w.startsWith('-'));
         const remote = args[0] || null;
-        const branches = args.slice(1).map(r => branchOf(r.replace(/^\+/, '').split(':').pop())).filter(Boolean);
+        const branches = args.slice(1).map(r => branchOf(r.replace(/^\+/, '').split(':').pop())).filter(b => b && b !== 'HEAD');   // a bare HEAD is the current branch: read from git then
         out.push({ kind: 'push', remote, branches: branches.length ? branches : null, force: /(^|\s)(-f|--force|--force-with-lease(=\S+)?)(\s|$)/.test(seg) || args.some(a => a.startsWith('+')) });
       }
       continue;
@@ -140,8 +142,9 @@ export function classify(raw, { hubMade, workerBranches = new Set(), login = nul
     if (!kind) continue;   // PR merges come from the closed-PR list, which names the PR
     const sha = plainSha(a.after), mine = kind === 'push' || kind === 'force_push' ? !!hubMade?.push(ref, sha) : false;
     const ev = { key: `a:${a.id}`, kind, ref, pr: null, actor: actor(a.actor), hubMade: mine, sha: short(sha), run: null, at: a.timestamp || null, wouldWake: null };
+    if (kind === 'push' || kind === 'force_push') ev.recheck = () => !!hubMade?.push(ref, sha);
     if (kind === 'push' && isMainRef(ref) && !mine) ev.wouldWake = 'push_to_main_outside';
-    if (kind === 'force_push' && workerBranches.has(ref)) ev.wouldWake = 'force_push_worker_branch';
+    if (kind === 'force_push' && workerBranches.has(ref) && !mine) ev.wouldWake = 'force_push_worker_branch';
     out.push(ev);
   }
   for (const r of raw.runs || []) {
@@ -158,7 +161,8 @@ export function classify(raw, { hubMade, workerBranches = new Set(), login = nul
     const kind = merged ? 'pr_merged' : 'pr_closed';
     const mc = plainSha(c.mergeCommit?.oid);
     const mine = !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null);
-    out.push({ key: `p:${number}:${merged ? 'merged' : 'closed'}`, kind, ref: plainBranch(c.headRefName), pr: number, actor: actor(merged ? c.mergedBy : null), hubMade: mine, sha: short(mc), run: null, at: c.mergedAt || c.closedAt || null, wouldWake: mine ? null : 'pr_closed_outside' });
+    out.push({ key: `p:${number}:${merged ? 'merged' : 'closed'}`, kind, ref: plainBranch(c.headRefName), pr: number, actor: actor(merged ? c.mergedBy : null), hubMade: mine, sha: short(mc), run: null, at: c.mergedAt || c.closedAt || null, wouldWake: mine ? null : 'pr_closed_outside',
+      recheck: () => !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null) });
   }
   return out;
 }
@@ -181,7 +185,7 @@ export function wakeMessage(events) {
 export class GitWatch {
   // run(cmd, args, cwd) -> Promise<stdout> (rejects on failure): the repo's queued runner. log: the project's EventLog.
   // isPaused(): true holds wakes. send(text, events): leave out in C1 (wakes are only written down). workerBranches(): extra branch names.
-  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, timers = { setInterval, clearInterval } }) {
+  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, timers = { setTimeout, clearTimeout } }) {
     Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, timers });
     this.hubMade = new HubMade(hubMadeFile, { now });
     this.seenJson = seenFile ? jsonFile(seenFile, { kind: 'object', label: 'GitHub events already seen' }) : null;
@@ -193,10 +197,22 @@ export class GitWatch {
     this.pending = new Map();   // would-wake events held back (paused), tried again each poll
     this.state = { project: name, checkedAt: null, reachedAt: null, errors: [], gh: { available: null, signedIn: null, login: null }, main: null, worktrees: [], prs: [], runs: [], graph: [] };
     this.polling = null; this.lastPollAt = 0; this.refs = null; this.timer = null; this.ghCmd = null;
+    this.running = false; this.failures = 0;   // polls in a row that reached neither git nor GitHub
+    this.held1 = new Map();                    // key -> event: a push or merge not yet matched to the hub's own, held one poll (see take)
   }
 
-  start() { if (!this.timer) { this.timer = this.timers.setInterval(() => { this.poll().catch(() => { }); }, this.intervalMs); this.timer.unref?.(); this.poll().catch(() => { }); } }
-  stop() { if (this.timer) { this.timers.clearInterval(this.timer); this.timer = null; } }
+  // Polls every 90 s; while neither git nor GitHub can be reached it backs off (180 s, 360 s, ... at most 10 minutes) and is back to 90 s
+  // after the first good poll. Each poll schedules the next, so a slow one never overlaps itself.
+  start() { if (!this.running) { this.running = true; this.tick(); } }
+  tick() {
+    return this.poll().catch(() => { }).finally(() => {
+      if (!this.running) return;
+      this.timer = this.timers.setTimeout(() => this.tick(), this.nextDelay());
+      this.timer.unref?.();
+    });
+  }
+  nextDelay() { return this.failures ? Math.min(this.intervalMs * 2 ** this.failures, BACKOFF_MAX_MS) : this.intervalMs; }
+  stop() { this.running = false; if (this.timer) { this.timers.clearTimeout(this.timer); this.timer = null; } }
 
   // Refresh: at most once per 15 s; a poll already running is the answer.
   refresh() {
@@ -224,7 +240,8 @@ export class GitWatch {
   async doPoll() {
     this.lastPollAt = this.now();
     const errors = [], st = this.state;
-    const tryStep = async (label, fn, dflt) => { try { return await fn(); } catch (e) { errors.push(`${label}: ${first(e)}`); return dflt; } };
+    const good = new Set();   // the steps that worked, by label
+    const tryStep = async (label, fn, dflt) => { try { const v = await fn(); good.add(label); return v; } catch (e) { errors.push(`${label}: ${first(e)}`); return dflt; } };
     // 1. fetch (the hub's own call; --no-auto-gc so a poll never starts a repack)
     const fetched = await tryStep('git fetch', async () => { await this.run('git', ['fetch', '--prune', '--no-auto-gc', 'origin'], this.dir); return true; }, false);
     // 2. local state: worktrees, the main folder, branches
@@ -246,16 +263,21 @@ export class GitWatch {
     let reached = false;
     const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
     st.gh.login = login || null;
-    const prsRaw = await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
+    // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
+    // timeout) and the next poll is later (see nextDelay).
+    const down = !fetched && !reached;
+    this.failures = down ? this.failures + 1 : 0;
+    if (down) errors.push('GitHub and the remote were not reached, so the rest of this poll was skipped');
+    const prsRaw = down ? null : await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
     const prs = (prsRaw || st.prs.map(p => ({ ...p, headRefName: p.branch, headRefOid: p.headSha, statusCheckRollup: p.checks, author: { login: p.author } }))).map(p => ({
       number: p.number, title: String(p.title || ''), branch: p.headRefName, headSha: p.headRefOid || null, draft: !!p.isDraft, author: p.author?.login || null, mergeable: p.mergeable || null,
       checks: (p.statusCheckRollup || []).map(c => ({ name: c.name || c.context || '', status: c.status || '', conclusion: c.conclusion || '', state: c.state || '', detailsUrl: c.detailsUrl || c.targetUrl || '' })),
       ci: rollup(p.statusCheckRollup)
     }));
-    const closed = await tryStep('closed PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'closed', '--limit', '10', '--json', 'number,headRefName,mergedAt,mergedBy,closedAt,mergeCommit']) || '[]'), []);
-    const runs = await tryStep('runs', async () => JSON.parse(await this.gh(['run', 'list', '--branch', 'main', '--limit', '5', '--json', 'databaseId,status,conclusion,headSha,name,url']) || '[]'), []);
-    let activity = await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
-    if (activity === null) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
+    const closed = down ? [] : await tryStep('closed PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'closed', '--limit', '10', '--json', 'number,headRefName,mergedAt,mergedBy,closedAt,mergeCommit']) || '[]'), []);
+    const runs = down ? [] : await tryStep('runs', async () => JSON.parse(await this.gh(['run', 'list', '--branch', 'main', '--limit', '5', '--json', 'databaseId,status,conclusion,headSha,name,url']) || '[]'), []);
+    let activity = down ? [] : await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
+    if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
     if (prsRaw || closed.length || runs.length) reached = true;
     // 4. the graph
     const graph = await tryStep('graph', async () => {
@@ -268,7 +290,10 @@ export class GitWatch {
     const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
     const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
     Object.assign(st, { checkedAt: this.now(), errors, main, worktrees, prs, runs, graph, ...(reached || fetched ? { reachedAt: this.now() } : {}), fetched });
-    this.take(events);
+    // A first look counts as done only when the activity, the runs and the closed PRs were all really read: a poll made offline
+    // cannot be the baseline, or a later poll would file all the old events as news.
+    const complete = !down && good.has('closed PRs') && good.has('runs') && (good.has('activity') || good.has('ls-remote'));
+    this.take(events, complete);
     return this.view();
   }
 
@@ -289,12 +314,21 @@ export class GitWatch {
   }
 
   // New events: logged once each (the log is the feed after a restart), and the ones that would wake are worked out and written down.
-  take(events) {
+  take(events, complete = true) {
     const logged = new Set(this.log.ofType('git_event').map(e => e.key));
     const baseline = this.baseline;
     const fresh = [];
-    for (const e of events) {
+    // Held events come first. One that GitHub reports again is replaced by its fresh reading; one that it does not (the remote-branch
+    // fallback reports a change only once) is looked at again against what the hub has recorded since.
+    const todo = new Map(this.held1);
+    for (const e of events) todo.set(e.key, e);
+    for (const e of todo.values()) if (!events.includes(e) && e.recheck?.()) { e.hubMade = true; e.wouldWake = null; }
+    for (const e of todo.values()) {
       if (this.seen.has(e.key)) continue;
+      // A push or merge that does not match one of the hub's own yet waits one more poll: the agent's tool result may be only seconds
+      // behind GitHub, and the hub's own merge must never be filed as outside.
+      if (!baseline && !e.hubMade && HOLD_KINDS.has(e.kind) && !this.held1.has(e.key)) { this.held1.set(e.key, e); continue; }
+      this.held1.delete(e.key);
       this.seen.add(e.key);
       if (logged.has(e.key)) continue;
       const wake = !baseline && e.wouldWake ? e.wouldWake : null;
@@ -314,11 +348,12 @@ export class GitWatch {
       }
     } else if (due.length) this.state.held = due.length;
     if (!due.length || !this.isPaused()) delete this.state.held;
-    this.baseline = false;
-    this.saveSeen();
+    if (baseline && complete) { this.baseline = false; this.seen.add(SETTLED); }
+    if (!baseline || complete) this.saveSeen();   // a baseline that is not finished is never saved: a restart must start it again
   }
 
   saveSeen() {
+    if (!this.seen.size) return;   // never an empty list as a good file
     const cap = s => [...s].slice(-KEEP_KEYS);
     this.seen = new Set(cap(this.seen)); this.sent = new Set(cap(this.sent));
     try { this.seenJson?.update(() => ({ version: 1, seen: [...this.seen], sent: [...this.sent] }), { space: 0 }); } catch { }   // damaged: kept in memory, shown on the page

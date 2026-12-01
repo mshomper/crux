@@ -2,7 +2,7 @@
 // feed. A fake runner stands in for git and gh: nothing real is fetched or run.
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
 import { EventLog } from '../lib/events.mjs';
@@ -143,13 +143,15 @@ test('the first poll with no git-seen.json marks everything seen and wakes nothi
   assert.equal(g.woken().length, 0, 'baseline: nothing wakes');
   assert.deepEqual(g.log.ofType('git_event').map(e => [e.key, e.seeded, e.wouldWake]), [['a:1', true, null], ['r:1', true, null]], 'but the feed has them');
   assert.ok(JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8')).seen.includes('a:1'));
-  // news: two events in one poll -> one message
-  g.f.world.activity = [push(2, 'main', SHA(9), 'someone'), push(1, 'main', SHA(8), 'someone')];
-  g.f.world.runs = [{ databaseId: 2, status: 'completed', conclusion: 'failure', headSha: SHA(2), name: 'tiles.test', url: '' }, { databaseId: 1, status: 'completed', conclusion: 'failure', headSha: SHA(1), name: 'old', url: '' }];
+  // news: two pushes are held one poll (the hub's own tool result may be seconds behind), then go out as one message
+  g.f.world.activity = [push(3, 'main', SHA(10), 'someone'), push(2, 'main', SHA(9), 'someone'), push(1, 'main', SHA(8), 'someone')];
   g.clock.t += 90000; await g.w.poll();
+  assert.equal(g.woken().length, 0, 'held one poll');
+  assert.equal(g.log.ofType('git_event').length, 2, 'and not filed yet');
+  await g.w.poll();
   const [w1] = g.woken();
   assert.equal(g.woken().length, 1, 'one message for the poll');
-  assert.equal(w1.keys.length, 2); assert.match(w1.text, /Push to main from outside the hub[\s\S]*CI failed: main/);
+  assert.equal(w1.keys.length, 2); assert.match(w1.text, /Push to main from outside the hub[\s\S]*Push to main from outside the hub/);
   assert.ok(g.log.ofType('git_event').every(e => e.woke === false), 'C1 never wakes: it only writes it down');
   await g.w.poll(); assert.equal(g.woken().length, 1, 'the same events never wake twice');
   // a restart: a new watch reads git-seen.json and repeats nothing
@@ -157,6 +159,14 @@ test('the first poll with no git-seen.json marks everything seen and wakes nothi
   await again.poll();
   assert.equal(g.woken().length, 1);
   assert.equal(g.log.ofType('git_event').length, 4, 'and logs nothing twice');
+});
+
+test('a CI failure is not a hub-made kind: it goes out in the poll that sees it', async t => {
+  const g = watch(t, {});
+  await g.w.poll();
+  g.f.world.runs = [{ databaseId: 2, status: 'completed', conclusion: 'failure', headSha: SHA(2), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/2' }];
+  await g.w.poll();
+  assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /CI failed: main, check tiles\.test, run 2/);
 });
 
 test('a damaged git-seen.json is kept, treated as a baseline, and holds every wake until it is repaired', async t => {
@@ -167,7 +177,7 @@ test('a damaged git-seen.json is kept, treated as a baseline, and holds every wa
   await w.poll();
   assert.equal(g.woken().length, 0);
   g.f.world.activity = [push(2, 'main', SHA(9), 'someone'), push(1, 'main', SHA(8), 'someone')];
-  await w.poll();
+  await w.poll(); await w.poll();
   assert.equal(g.woken().length, 0, 'damaged: nothing is sent, because "once, ever" cannot be kept');
   assert.equal(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8'), '{ "seen": [', 'and the file is not written over');
   assert.ok(readdirSync(join(g.dir, '.crux')).some(n => n.startsWith('git-seen.damaged-')), 'a copy was kept');
@@ -179,7 +189,7 @@ test('wakes are held while the project is paused and go out once, after Resume',
   await g.w.poll();
   g.state.paused = true;
   g.f.world.activity = [push(5, 'main', SHA(9), 'someone')];
-  await g.w.poll();
+  await g.w.poll(); await g.w.poll();
   assert.equal(g.woken().length, 0); assert.equal(g.w.view().paused, true); assert.equal(g.w.state.held, 1);
   await g.w.poll(); assert.equal(g.woken().length, 0);
   g.state.paused = false;
@@ -193,7 +203,7 @@ test('C2 only: with send given the message goes out once through it, with the sa
   const g = watch(t, { activity: [] }, { send: (text, evs) => sent.push([text, evs.map(e => e.key)]) });
   await g.w.poll();
   g.f.world.activity = [push(5, 'main', SHA(9), 'someone')];
-  await g.w.poll(); await g.w.poll();
+  await g.w.poll(); await g.w.poll(); await g.w.poll();
   assert.equal(sent.length, 1); assert.deepEqual(sent[0][1], ['a:5']);
   assert.equal(g.woken().length, 0, 'sent, so not only written down');
 });
@@ -231,7 +241,7 @@ test('with no activity list the remote\'s branches are compared with the last po
   await g.w.poll();
   assert.equal(g.log.ofType('git_event').length, 0, 'the first look is only a baseline');
   g.f.world.remoteHeads = `${SHA(3)}\trefs/heads/main\n${SHA(2)}\trefs/heads/feat/x\n${SHA(4)}\trefs/heads/feat/new\n`;
-  await g.w.poll();
+  await g.w.poll(); await g.w.poll();   // the push on main is held one poll
   assert.deepEqual(g.log.ofType('git_event').map(e => [e.kind, e.ref, e.actor]).sort(), [['branch_created', 'feat/new', 'unknown'], ['push', 'main', 'unknown']]);
   assert.equal(g.woken().length, 1);
 });
@@ -261,13 +271,96 @@ test('a push or merge is recorded from a tool result that was not an error, with
   // the next poll sees GitHub's activity for that push and calls it the hub's own: no wake
   await g.w.poll();
   g.f.world.activity = [push(9, 'feat/x', SHA(5), 'matt-gh'), push(10, 'main', SHA(5), 'matt-gh')];
-  await g.w.poll();
+  await g.w.poll(); await g.w.poll();   // an event that is not the hub's is held one poll before it is filed
   const ev = Object.fromEntries(g.log.ofType('git_event').map(e => [e.key, e]));
   assert.equal(ev['a:9'].hubMade, true);
   assert.equal(ev['a:10'].hubMade, false, 'the same commit pushed to another branch is not the hub\'s push');
   assert.equal(ev['a:10'].wouldWake, 'push_to_main_outside');
   // records survive a restart
   assert.equal(g.make().hubMade.list.length, 2);
+});
+
+// ---------- review of #157 ----------
+test('a first poll made offline is not the baseline: nothing is saved, and the first complete poll files the old events as seen, not as news', async t => {
+  const g = watch(t, { activity: [push(1, 'main', SHA(8), 'someone')], runs: [{ databaseId: 1, status: 'completed', conclusion: 'failure', headSha: SHA(1), name: 'old', url: '' }], fail: () => ({ message: 'no route to host' }) });
+  const seen = join(g.dir, '.crux', 'git-seen.json');
+  await g.w.poll();
+  assert.equal(g.w.baseline, true, 'still the baseline');
+  assert.equal(existsSync(seen), false, 'no seen file, and never an empty one');
+  // back online: the old events are seeded, nothing wakes
+  g.f.world.fail = null;
+  await g.w.poll();
+  assert.equal(g.w.baseline, false);
+  assert.equal(g.woken().length, 0);
+  assert.deepEqual(g.log.ofType('git_event').map(e => e.seeded), [true, true]);
+  const saved = JSON.parse(readFileSync(seen, 'utf8'));
+  assert.ok(saved.seen.length > 0 && saved.seen.includes('a:1'), 'saved, with a marker, so even a quiet repo\'s file is never empty');
+  // a partial look (the activity list not read) is not complete either
+  const h = watch(t, { activity: [], fail: k => (/\/activity/.test(k) || k.startsWith('git ls-remote') ? { message: 'x' } : null) });
+  await h.w.poll();
+  assert.equal(h.w.baseline, true);
+  // a repo with no events at all still saves a non-empty file once complete
+  const q = watch(t, {});
+  await q.w.poll();
+  assert.ok(JSON.parse(readFileSync(join(q.dir, '.crux', 'git-seen.json'), 'utf8')).seen.length > 0);
+});
+
+test('a force push by the hub itself to a worker branch does not wake', () => {
+  const hubMade = new HubMade(null, { now: () => 1 });
+  hubMade.add({ kind: 'push', agent: 'git-builder', ref: 'feat/x', sha: SHA(5), force: true });
+  const workerBranches = new Set(['feat/x']);
+  const evs = classify({ activity: [push(1, 'feat/x', SHA(5), 'matt-gh', 'force_push'), push(2, 'feat/x', SHA(6), 'someone', 'force_push')] }, { hubMade, workerBranches });
+  assert.deepEqual(evs.map(e => [e.hubMade, e.wouldWake]), [[true, null], [false, 'force_push_worker_branch']]);
+});
+
+test('with neither git nor GitHub reachable the other gh calls are skipped and the next poll backs off: 180 s, 360 s, at most 10 minutes; a good poll resets it', async t => {
+  const g = watch(t, { fail: () => ({ message: 'no route to host' }) });
+  assert.equal(g.w.nextDelay(), 90000);
+  const delays = [];
+  for (let i = 0; i < 5; i++) { const before = g.f.calls.length; await g.w.poll(); delays.push(g.w.nextDelay()); if (i === 0) assert.ok(!g.f.calls.slice(before).some(c => c.args[0] === 'pr' || c.args[0] === 'run' || (c.args[0] === 'api' && /activity/.test(c.args[1]))), 'no gh pr, run or activity calls'); }
+  assert.deepEqual(delays, [180000, 360000, 600000, 600000, 600000], JSON.stringify(delays));
+  assert.ok(g.w.state.errors.some(e => /skipped/.test(e)));
+  g.f.world.fail = null;
+  await g.w.poll();
+  assert.equal(g.w.nextDelay(), 90000);
+  // gh down but the remote reachable is not "down": the poll goes on
+  const h = watch(t, { fail: k => (k.startsWith('gh ') ? { message: 'x' } : null) });
+  await h.w.poll(); assert.equal(h.w.nextDelay(), 90000);
+  // start() schedules each next poll after the last one ends, at that delay
+  const timers = [], seen = [];
+  const s = watch(t, { fail: () => ({ message: 'down' }) }, { timers: { setTimeout: (f, ms) => { seen.push(ms); const x = { f, unref() { } }; timers.push(x); return x; }, clearTimeout() { } } });
+  await s.w.tick(); s.w.running = true; await s.w.tick(); await s.w.tick();
+  assert.deepEqual(seen, [360000, 600000], 'the first tick ran before start (nothing scheduled); then 2 and 3 failures in a row');
+  s.w.stop();
+});
+
+test('a merge or push the hub made is never filed as outside, even when GitHub shows it before the tool result arrives', async t => {
+  const g = watch(t, { mergeCommit: SHA(20) });
+  await g.w.poll();   // baseline
+  const merged = [{ number: 74, headRefName: 'feat/a', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(20) } }];
+  g.f.world.closed = merged;
+  g.f.world.activity = [push(30, 'main', SHA(20), 'matt-gh')];
+  await g.w.poll();   // GitHub shows the merge and the push to main first: held, not filed
+  assert.equal(g.log.ofType('git_event').length, 0);
+  g.f.world.pushed = SHA(20);
+  await g.w.recordToolResult({ agent: 'orchestrator-1', command: 'gh pr merge 74 --squash', ok: true, cwd: g.dir });   // the result arrives
+  await g.w.recordToolResult({ agent: 'orchestrator-1', command: 'git push origin main', ok: true, cwd: g.dir });
+  await g.w.poll();
+  const merge = g.log.ofType('git_event').find(e => e.key === 'p:74:merged');
+  assert.equal(merge.hubMade, true); assert.equal(merge.wouldWake, null);
+  assert.equal(g.woken().length, 0, 'the hub\'s own merge woke nobody');
+  // while a merge nobody recorded is filed as outside on the poll after
+  g.f.world.closed = [...merged, { number: 77, headRefName: 'feat/b', mergedAt: '2026-12-01T10:05:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(22) } }];
+  await g.w.poll(); assert.equal(g.woken().length, 0);
+  await g.w.poll(); assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /PR #77 merged outside the hub/);
+});
+
+test('git push origin HEAD is recorded for the current branch', async t => {
+  assert.deepEqual(parseGitCommand('git push origin HEAD'), [{ kind: 'push', remote: 'origin', branches: null, force: false }]);
+  assert.deepEqual(parseGitCommand('git push origin HEAD:feat/z'), [{ kind: 'push', remote: 'origin', branches: ['feat/z'], force: false }]);
+  const g = watch(t, { head: 'feat/y', pushed: SHA(5) });
+  const made = await g.w.recordToolResult({ agent: 'git-builder', command: 'git push -u origin HEAD', ok: true, cwd: g.dir });
+  assert.deepEqual(made.map(r => [r.ref, r.sha]), [['feat/y', SHA(5)]]);
 });
 
 test('agent.mjs pairs a git or gh call with its result by tool_use_id and hands it on with whether it was an error', () => {
