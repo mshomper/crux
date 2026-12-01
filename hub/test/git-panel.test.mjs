@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
-import { authorName, ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
+import { mergeGraph, filterLane, searchHTML, moreHTML, hitsHTML, authorName, ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
 import { diffPage } from '../lib/git-diff-page.mjs';
 import { Hub } from '../lib/hub.mjs';
 import { Memory } from '../lib/memory.mjs';
@@ -187,15 +187,17 @@ function page() {
   const root = { addEventListener: (ev, fn) => { handlers[ev] = fn; }, contains: () => true, querySelector: sel => mk(sel.replace(/^#/, '')) };
   const btn = (act, data = {}, parent = {}) => ({ dataset: { act, ...data }, parentElement: { dataset: parent }, closest: () => btn.self, matches: () => true });
   const click = (act, data = {}, parent = {}) => { const t = { dataset: { act, ...data }, parentElement: { dataset: parent } }; t.closest = () => t; return handlers.click({ target: t }); };
-  return { root, els, click, mk };
+  const type = v => handlers.input({ target: { matches: s => s === '[data-search]', value: v } });
+  return { root, els, click, mk, type };
 }
 function panel(over = {}) {
-  const p = page(), calls = { get: [], post: [], answer: [], thread: 0 }, timers = { set: [], cleared: [] };
-  const gp = new GitPanel({ root: p.root, project: () => ({ name: 'proj' }), agents: () => agents, cards: () => over.cards || [{ id: 'c1', open: [{ i: 1, text: 'Merge PR #74 now?' }] }],
-    get: async path => { calls.get.push(path); if (/\/commit\//.test(path)) return { sha: path.split('/').pop(), files: [{ path: 'a.js', add: 1, del: 0 }] }; if (over.fail) throw new Error('hub says no'); return over.data || STATE; },
+  const p = page(), calls = { get: [], post: [], answer: [], thread: 0 }, timers = { set: [], cleared: [], timeouts: [] };
+  const gp = new GitPanel({ root: p.root, project: () => ({ name: over.name || 'proj' }), agents: () => agents, cards: () => over.cards || [{ id: 'c1', open: [{ i: 1, text: 'Merge PR #74 now?' }] }],
+    get: async path => { calls.get.push(path); if (over.route) { const r = await over.route(path); if (r !== undefined) return r; } if (/\/commit\//.test(path)) return { sha: path.split('/').pop(), files: [{ path: 'a.js', add: 1, del: 0 }] }; if (over.fail) throw new Error('hub says no'); return over.data || STATE; },
     post: async (path, body) => { calls.post.push([path, body]); return { ...STATE, checkedAt: NOW }; },
     answer: (card, index, text) => calls.answer.push([card, index, text]), openThread: () => { calls.thread++; }, now: () => NOW,
-    timers: { setInterval: (f, ms) => { timers.set.push(ms); return timers.set.length; }, clearInterval: t => timers.cleared.push(t) } });
+    timers: { setInterval: (f, ms) => { timers.set.push(ms); return timers.set.length; }, clearInterval: t => timers.cleared.push(t),
+      setTimeout: (f, ms) => { timers.timeouts.push({ f, ms, live: true }); return timers.timeouts.length; }, clearTimeout: t => { if (timers.timeouts[t - 1]) timers.timeouts[t - 1].live = false; } } });
   return { gp, p, calls, timers };
 }
 
@@ -335,4 +337,248 @@ test('the page wires the panel: refresh button, stylesheet, symbols, and the rou
   assert.match(readFileSync(new URL('../public/git.css', import.meta.url), 'utf8'), /@media \(pointer:coarse\)\{\.gp-crow::before\{[^}]*top:-6px;bottom:-6px/, 'commit rows reach 44 px on a phone');
   const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(server, /'GET \/api\/git\/commit'/); assert.match(server, /git-diff/); assert.match(server, /\.\.\.AGENT_CONTENT/);
+});
+
+// ---------- history: pages, branch filter, search ----------
+const many = (from, n) => Array.from({ length: n }, (_, i) => commit(from + i, [from + i + 1], `c${from + i}`, i === 0 && from === 1000 ? ['origin/main'] : []));
+
+test('lanes stay right across pages: a second page extends the lines of the first, and a commit is never counted twice', () => {
+  const first = [commit(30, [20], 'tip of main', ['origin/main']), commit(29, [20], 'branch work', ['origin/feat/elevation'], 'elevation')];
+  const second = [commit(20, [10], 'older main'), commit(10, [], 'root'), commit(30, [20], 'tip of main', ['origin/main'])];
+  const all = mergeGraph(first, second);
+  assert.deepEqual(all.map(c => c.sha), [SHA(30), SHA(29), SHA(20), SHA(10)]);
+  const prs = [{ number: 1, branch: 'feat/elevation', headSha: SHA(29) }];
+  const one = buildLanes({ graph: first, prs, owners: STATE.owners, agents });
+  const two = buildLanes({ graph: all, prs, owners: STATE.owners, agents });
+  assert.equal(one.rows.find(r => r.sha === SHA(30)).lane, two.rows.find(r => r.sha === SHA(30)).lane, 'the first page keeps its lanes');
+  assert.deepEqual([20, 10].map(n => two.rows.find(r => r.sha === SHA(n)).lane), [0, 0], 'the new commits sit on the main line');
+  assert.equal(layoutGraph(two.rows, two.lanes).paths.length, 3, 'links across the page seam are drawn');
+});
+
+test('the legend is the filter: one branch alone, drawn in its own lane; tap again for all; no toggle switch', () => {
+  const m = buildLanes({ graph: GRAPH, prs: STATE.prs, worktrees: STATE.worktrees, owners: STATE.owners, agents });
+  const f = filterLane(m, 'feat/elevation');
+  assert.deepEqual(f.lanes.map(l => l.name), ['feat/elevation']); assert.deepEqual(f.rows.map(r => [r.sha, r.lane]), [[SHA(8), 0], [SHA(7), 0]]);
+  assert.equal(filterLane(m, 'gone'), m); assert.equal(filterLane(m, null), m);
+  const html = graphHTML(f, { project: 'proj' });
+  assert.equal((html.match(/class="gp-crow/g) || []).length, 2);
+  const lit = legendHTML(m.lanes, 'feat/elevation');
+  assert.match(lit, /class="gp-legend picked"/); assert.match(lit, /<button type="button" data-act="lane" data-lane="feat\/elevation" aria-pressed="true" class="on"/);
+  assert.match(lit, /data-lane="main" aria-pressed="false" class=""/); assert.doesNotMatch(lit, /type="checkbox"|role="switch"/);
+  assert.doesNotMatch(legendHTML(m.lanes), /picked/);
+});
+
+test('Show next 100: the panel asks for the next page by what it holds, adds it, and the button goes when a page comes back short', async () => {
+  const first = many(1000, 100).map((c, i, a) => ({ ...c, parents: a[i + 1] ? [a[i + 1].sha] : [SHA(5000)] }));
+  const second = Array.from({ length: 40 }, (_, i) => commit(5000 + i, [5001 + i], `old${i}`));
+  const { gp, p, calls } = panel({ data: { ...STATE, graph: first, prs: [], owners: {} }, route: path => (/\/log\?skip=/.test(path) ? { skip: 100, commits: second, more: false } : undefined) });
+  await gp.load();
+  assert.match(p.els['git-body'].innerHTML, /data-act="morelog"[^>]*>Show next 100</);
+  await p.click('morelog');
+  assert.deepEqual(calls.get.filter(c => /\/log/.test(c)), ['/api/git/proj/log?skip=100&key=']);
+  assert.equal((p.els['git-body'].innerHTML.match(/class="gp-crow/g) || []).length, 140);
+  assert.doesNotMatch(p.els['git-body'].innerHTML, /Show next/);
+  await gp.load(); assert.equal((p.els['git-body'].innerHTML.match(/class="gp-crow/g) || []).length, 140, 'a poll keeps the pages already read');
+  const short = panel(); await short.gp.load();
+  assert.doesNotMatch(short.p.els['git-body'].innerHTML, /Show next/, 'a short first page has no button');
+});
+
+test('tapping a branch filters the graph, tapping it again shows all', async () => {
+  const { gp, p } = panel();
+  await gp.load();
+  const rows = () => (p.els['git-body'].innerHTML.match(/class="gp-crow/g) || []).length;
+  assert.equal(rows(), GRAPH.length);
+  await p.click('lane', { lane: 'feat/elevation' });
+  assert.equal(rows(), 2); assert.match(p.els['git-body'].innerHTML, /only feat\/elevation/); assert.match(p.els['git-body'].innerHTML, /gp-legend picked/);
+  await p.click('lane', { lane: 'feat/elevation' });
+  assert.equal(rows(), GRAPH.length);
+});
+
+test('search: waits for a pause in typing, asks the server once, shows plain rows, drops a late reply, and clearing returns to the graph', async () => {
+  const hits = { q: 'gain', commits: [{ sha: SHA(8), author: 'matt-gh', at: NOW - 60000, subject: 'Gain <b>per</b> section' }, { sha: SHA(7), author: 'elevation', at: NOW - 120000, subject: 'Smooth samples' }], more: false };
+  const { gp, p, calls, timers } = panel({ route: path => (/\/search\?q=/.test(path) ? hits : undefined) });
+  await gp.load();
+  p.type('g'); p.type('ga'); p.type('gain');
+  assert.equal(timers.timeouts.filter(t => t.live).length, 1, 'only the last key counts'); assert.equal(timers.timeouts.at(-1).ms, 350);
+  assert.equal(calls.get.filter(c => /search/.test(c)).length, 0);
+  timers.timeouts.at(-1).f(); await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(calls.get.filter(c => /search/.test(c)), ['/api/git/proj/search?q=gain']);
+  const html = p.els['git-body'].innerHTML;
+  assert.equal((html.match(/class="gp-hit/g) || []).length, 2); assert.match(html, /2 found/); assert.doesNotMatch(html, /<b>per/); assert.match(html, /gp-author you"[^>]*><i><\/i>You</);
+  assert.doesNotMatch(html, /gp-crow/, 'the graph gives way to the results'); assert.match(html, /data-search[^>]*value="gain"/);
+  await p.click('hit', { sha: SHA(8) });
+  assert.match(p.els['git-body'].innerHTML, /gp-hit sel/); assert.match(p.els['git-body'].innerHTML, /gp-cdetail/);
+  await p.click('clear');
+  assert.match(p.els['git-body'].innerHTML, /gp-crow/); assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-hit/);
+  // a reply that arrives after the words changed is dropped
+  let late; const slow = panel({ route: path => (/\/search\?q=/.test(path) ? new Promise(r => { late = r; }) : undefined) });
+  await slow.gp.load(); slow.p.type('old'); slow.timers.timeouts.at(-1).f(); await new Promise(r => setTimeout(r, 2));
+  slow.p.type(''); late(hits); await new Promise(r => setTimeout(r, 2));
+  assert.doesNotMatch(slow.p.els['git-body'].innerHTML, /gp-hit/);
+  assert.match(hitsHTML({ commits: [], more: false }), /Nothing in the history matches/);
+  assert.match(hitsHTML({ commits: hits.commits, more: true }), /newest 2/);
+});
+
+test('the server pages the graph and searches the whole history with arguments only: fixed strings, case-insensitive, input checked', async t => {
+  const root = makeTmp('crux-gh-', t), dir = join(root, 'proj');
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  const calls = [];
+  const line = (n, who, subj, at = 1000 + n) => `${SHA(n)}\0${n > 1 ? SHA(n - 1) : ''}\0${who}\0${at}\0${subj}\0`;
+  const run = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === 'log' && args.includes('--branches')) {
+      if (args.some(a => a.startsWith('--grep='))) return `${line(5, 'a', 'Fix gain')}\n${line(3, 'b', 'Fix gain too')}\n`;
+      if (args.some(a => a.startsWith('--author='))) return `${line(5, 'a', 'Fix gain')}\n${line(4, 'Gail', 'other')}\n`;
+      return `${line(2, 'c', 'touches gain.js')}\n`;
+    }
+    if (args[0] === 'log') return Array.from({ length: 100 }, (_, i) => line(500 - i, 'x', `s${i}`)).join('\n');
+    if (args[0] === 'for-each-ref') return 'refs/remotes/origin/main\nrefs/remotes/origin/docs/decisions\n';
+    if (args[0] === 'worktree') return `worktree ${dir}\nbranch refs/heads/main\n`;
+    if (args[0] === 'rev-list' && args[1] === '--left-right') return '0\t0\n';
+    if (args[0] === 'pr') return '[]'; if (args[0] === 'api' && args[1] === 'user') return 'matt\n'; if (args[0] === 'api') return '[]'; if (args[0] === 'run') return '[]';
+    if (args[0] === 'rev-parse') return `${SHA(3)}\n`;
+    return '';
+  };
+  const hub = new Hub({ projects: [dir], memory: new Memory(join(root, 'home')), settings: new HubSettings({ file: null }), noAgents: true, watchGit: true, gitRun: () => run });
+  const w = hub.project('proj').gitWatch;
+  assert.deepEqual(await hub.gitLog('proj', 0), { skip: 0, commits: [], more: false, key: '' }, 'nothing before the first poll');
+  await hub.gitRefresh('proj');
+  const first = calls.find(c => c[1] === 'log' && !c.includes('--skip'));
+  assert.deepEqual(first.slice(1, 5), ['log', '--date-order', '-n', '100']); assert.ok(first.includes('refs/remotes/origin/main'));
+  const page = await hub.gitLog('proj', 100);
+  const pc = calls.filter(c => c[1] === 'log' && c.includes('--skip')).at(-1);
+  assert.deepEqual(pc.slice(1, 5), ['log', '--date-order', '--skip', '100']); assert.equal(pc[pc.indexOf('-n') + 1], '100'); assert.ok(pc.includes('refs/remotes/origin/main'));
+  assert.equal(page.commits.length, 100); assert.equal(page.more, true);
+  for (const bad of [-1, 1.5, 'abc', '1; rm -rf', 99999, '--output=x']) await assert.rejects(() => hub.gitLog('proj', bad), /not a place/, String(bad));
+  // search
+  calls.length = 0;
+  const r = await hub.gitSearch('proj', '  Fix gain ');
+  const s = calls.filter(c => c[1] === 'log');
+  assert.equal(s.length, 3); assert.ok(s.every(c => c[0] === 'git' && c.includes('--branches') && c.includes('--remotes') && c[c.indexOf('-n') + 1] === '100'));
+  assert.ok(s[0].includes('--grep=Fix gain') && s[0].includes('-F') && s[0].includes('-i'));
+  assert.ok(s[1].includes('--author=Fix gain') && s[1].includes('-F') && s[1].includes('-i'));
+  assert.deepEqual(s[2].slice(s[2].indexOf('--')), ['--', ':(glob,icase)**/*Fix gain*', ':(glob,icase)**/*Fix gain*/**']);
+  assert.deepEqual(r.commits.map(c => c.sha), [SHA(5), SHA(4), SHA(3), SHA(2)], 'newest first, a commit found twice once');
+  assert.deepEqual(Object.keys(r.commits[0]), ['sha', 'author', 'at', 'subject']);
+  calls.length = 0; await hub.gitSearch('proj', 'a*[b]\\?.js');
+  assert.equal(calls.filter(c => c[1] === 'log').at(-1).at(-2), ':(glob,icase)**/*a\\*\\[b\\]\\\\\\?.js*', 'glob characters in a file name are matched as letters');
+  for (const [q, msg] of [['a', /at least two/], ['', /at least two/], ['x'.repeat(81), /under 80/], ['bad\nline', /cannot take/], ['bad\0nul', /cannot take/]]) await assert.rejects(() => hub.gitSearch('proj', q), msg);
+  assert.equal((await hub.gitSearch('proj', 'x'.repeat(80))).q.length, 80);
+  // a failing git in one of the three searches still answers; all three failing says so plainly
+  const keep = w.run;
+  w.run = async (c, a) => { if (a.some(x => String(x).startsWith('--author='))) throw new Error('boom'); return keep(c, a); };
+  assert.ok((await hub.gitSearch('proj', 'gain')).commits.length > 0);
+  w.run = async () => { throw new Error('boom'); };
+  await assert.rejects(() => hub.gitSearch('proj', 'gain'), /could not search/);
+  w.stop();
+});
+
+async function watchWith(t, run) {
+  const root = makeTmp('crux-gh2-', t), dir = join(root, 'proj');
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  const hub = new Hub({ projects: [dir], memory: new Memory(join(root, 'home')), settings: new HubSettings({ file: null }), noAgents: true, watchGit: true, gitRun: () => run });
+  return { hub, w: hub.project('proj').gitWatch };
+}
+const lineOf = (n, who = 'a', subj = `s${n}`) => `${SHA(n)}\0${n > 1 ? SHA(n - 1) : ''}\0${who}\0${1000 + n}\0${subj}\0`;
+const quietRun = refs => async (cmd, args) => {
+  if (args[0] === 'for-each-ref') return refs();
+  if (args[0] === 'worktree') return 'worktree /x\nbranch refs/heads/main\n';
+  if (args[0] === 'rev-list' && args[1] === '--left-right') return '0\t0\n';
+  if (args[0] === 'log') return Array.from({ length: 100 }, (_, i) => lineOf(900 - i)).join('\n');
+  if (args[0] === 'pr' || args[0] === 'run') return '[]'; if (args[0] === 'api' && args[1] === 'user') return 'matt\n'; if (args[0] === 'api') return '[]';
+  if (args[0] === 'rev-parse') return `${SHA(3)}\n`;
+  return '';
+};
+
+test('one search at a time per project: a newer one replaces any that is waiting, so typing cannot pile git calls up', async t => {
+  const gates = [], ran = [];
+  const run = async (cmd, args) => {
+    if (args[0] === 'log' && args.includes('--branches')) { const g = args.find(a => a.startsWith('--grep=')); if (g) { ran.push(g); await new Promise(r => gates.push(r)); } return ''; }
+    return quietRun(() => '')(cmd, args);
+  };
+  const { w } = await watchWith(t, run);
+  const a = w.searchCommits('aa'), b = w.searchCommits('bb'), c = w.searchCommits('cc');
+  const bErr = assert.rejects(b, /replaced/);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(ran, ['--grep=aa'], 'only the first search is running; the others wait');
+  gates.shift()(); await a; await bErr;
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  assert.deepEqual(ran, ['--grep=aa', '--grep=cc'], 'the newest one ran next; the replaced one never did');
+  gates.shift()(); assert.equal((await c).q, 'cc');
+  assert.equal(w.searching, false); assert.equal(w.waiting, null);
+  const d = w.searchCommits('dd'); await new Promise(r => setImmediate(r)); gates.shift()(); assert.equal((await d).q, 'dd', 'idle again: runs straight away');
+  w.stop();
+});
+
+test('a page is only read against the branches it was counted for: a changed set of branches makes it stale', async t => {
+  let refs = 'refs/remotes/origin/main\n';
+  const { hub, w } = await watchWith(t, quietRun(() => refs));
+  await hub.gitRefresh('proj');
+  const key = hub.gitView('proj').graphKey;
+  assert.match(key, /^[0-9a-f]{12}$/);
+  const ok = await hub.gitLog('proj', 100, key);
+  assert.equal(ok.commits.length, 100); assert.equal(ok.key, key); assert.equal(ok.stale, undefined);
+  refs = 'refs/remotes/origin/main\nrefs/remotes/origin/docs/decisions\n';
+  w.lastPollAt = 0; await hub.gitRefresh('proj');
+  const now = hub.gitView('proj').graphKey; assert.notEqual(now, key, 'the key follows the set of branches');
+  const stale = await hub.gitLog('proj', 100, key);
+  assert.deepEqual([stale.stale, stale.commits.length, stale.key], [true, 0, now]);
+  assert.equal((await hub.gitLog('proj', 100, now)).commits.length, 100); assert.equal((await hub.gitLog('proj', 100)).commits.length, 100, 'no key: as before');
+  w.stop();
+});
+
+test('pages read before the first page moved on are dropped, never joined to it; the button hides at the deepest page', async () => {
+  const first = n => Array.from({ length: 100 }, (_, i) => commit(n - i, [n - i - 1], `c${n - i}`, i === 0 ? ['origin/main'] : []));
+  const second = Array.from({ length: 100 }, (_, i) => commit(700 - i, [699 - i], `old${i}`));
+  let page = first(900), key = 'k1';
+  const { gp, p, calls } = panel({ data: { ...STATE, prs: [], owners: {}, get graph() { return page; }, get graphKey() { return key; } }, route: path => (/\/log\?skip=/.test(path) ? { skip: 100, commits: second, more: true, key } : undefined) });
+  await gp.load(); await p.click('morelog');
+  assert.match(calls.get.at(-1), /\/log\?skip=100&key=k1$/);
+  assert.equal(gp.graphRows().length, 200);
+  page = first(901); await gp.load();   // a new commit arrived: the first page now ends one commit later
+  assert.equal(gp.graphRows().length, 100, 'the old second page would leave a gap, so it is dropped');
+  assert.match(p.els['git-body'].innerHTML, /Show next 100/);
+  await p.click('morelog'); assert.equal(gp.graphRows().length, 200);
+  key = 'k2'; await gp.load();   // the set of branches changed
+  assert.equal(gp.graphRows().length, 100, 'dropped when the branches change');
+  // a reply that is marked stale starts over instead of being joined
+  const stale = panel({ data: { ...STATE, prs: [], owners: {}, graph: first(900), graphKey: 'k1' }, route: path => (/\/log\?skip=/.test(path) ? { commits: [], more: false, stale: true } : undefined) });
+  await stale.gp.load(); await stale.p.click('morelog'); assert.equal(stale.gp.graphRows().length, 100); assert.match(stale.p.els['git-body'].innerHTML, /Show next 100/);
+  // the deepest page the server reads
+  const deep = panel({ data: { ...STATE, prs: [], owners: {}, graph: first(900), graphKey: 'k' } });
+  await deep.gp.load(); assert.equal(deep.gp.hasMore(), true);
+  deep.gp.extra = Array.from({ length: 19900 }, (_, i) => commit(5000 + i, [], 'x')); deep.gp.extraSig = deep.gp.sig(); deep.gp.moreFlag = true;
+  assert.equal(deep.gp.graphRows().length, 20000); assert.equal(deep.gp.hasMore(), false, 'no button at the limit');
+});
+
+test('A to B to A: nothing started for A is shown after a trip through B; the counters only count up', async () => {
+  let name = 'a'; const late = [];
+  const p = page();
+  const gp = new GitPanel({ root: p.root, project: () => ({ name }), agents: () => agents, now: () => NOW, post: async () => ({}),
+    get: async path => { if (/\/search/.test(path)) return new Promise(r => late.push(r)); return { ...STATE, project: path.split('/')[3], prs: [] }; },
+    timers: { setInterval: () => 1, clearInterval() { }, setTimeout: (f) => { f(); return 1; }, clearTimeout() { } } });
+  await gp.load(); p.type('gain'); await new Promise(r => setImmediate(r));
+  const seqA = gp.searchSeq, epochA = gp.epoch;
+  assert.equal(late.length, 1);
+  name = 'b'; await gp.load();                  // the project changes: the view is reset at once
+  assert.ok(gp.epoch > epochA && gp.searchSeq > seqA, 'counters moved up, not back to zero'); assert.equal(gp.query, ''); assert.equal(gp.results, null);
+  name = 'a'; await gp.load();                  // and back
+  assert.equal(gp.query, ''); assert.equal(gp.results, null, 'the search of the first visit is gone');
+  late[0]({ q: 'gain', commits: [{ sha: SHA(8), author: 'x', at: NOW, subject: 'stale hit' }], more: false }); await new Promise(r => setImmediate(r));
+  assert.equal(gp.results, null); assert.doesNotMatch(p.els['git-body'].innerHTML, /stale hit/);
+  // a project change seen by a click (no poll yet) resets the view too
+  gp.query = 'zz'; gp.results = { commits: [] }; name = 'c'; await p.click('sec', {}, { sec: 'wt' });
+  assert.equal(gp.query, ''); assert.equal(gp.loadedFor, 'c');
+});
+
+test('the server routes the page and the search, and the page wires the box and the button', () => {
+  const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /'GET \/api\/git\/log': \(\{ project, skip, key \}\) => hub\.gitLog\(project, skip, key\)/);
+  assert.match(server, /'GET \/api\/git\/search': \(\{ project, q \}\) => hub\.gitSearch\(project, q\)/);
+  assert.match(server, /\(\?!refresh\$\|commit\$\|log\$\|search\$\)/);
+  const css = readFileSync(new URL('../public/git.css', import.meta.url), 'utf8');
+  assert.match(css, /\.gp-search input\{/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-hit\{min-height:44px\}\}/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-legend button\{min-height:44px/);
+  assert.doesNotMatch(css, /overflow-x:\s*(auto|scroll)/);
+  assert.match(searchHTML('a"b'), /value="a&quot;b"/); assert.match(searchHTML('a"b'), /data-act="clear"/); assert.doesNotMatch(searchHTML(''), /data-act="clear"/);
+  assert.match(moreHTML(true), /disabled/);
 });

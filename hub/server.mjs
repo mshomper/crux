@@ -90,7 +90,8 @@ account.applyAtStart({ bundled: BUNDLED });
 // hub.json and the --retire-at flag, and are saved in ~/.crux-hub; a change made in the page wins from then on.
 const settings = new HubSettings({ initial: { ...hubCfg, retireAt } });
 // Decision 55: the Conductor keeps its log and handoffs in the hub's own state folder, next to settings.json.
-const hub = new Hub({ projects, defaults: hubCfg.defaults, settings, noAgents, conductorDir: join(dataDir(), 'conductor') });
+// A test hub reads no git unless CRUX_HUB_WATCH_GIT=1 (screenshots of the Git panel on a throwaway repo; read-only git and gh).
+const hub = new Hub({ projects, defaults: hubCfg.defaults, settings, noAgents, ...(noAgents && process.env.CRUX_HUB_WATCH_GIT === '1' ? { watchGit: true } : {}), conductorDir: join(dataDir(), 'conductor') });
 // The saved key (Account card) is used by the hub in memory and reaches agents through apiKeyHelper, never the environment.
 // What the Account card is told: the account's own view, plus a problem line when Claude Code said it is not using the helper.
 const accountView = () => { const v = account.view(); return !v.problem && hub.keyProblem ? { ...v, problem: hub.keyProblem } : v; };
@@ -294,6 +295,8 @@ const routes = {
   // any change). The feed comes from here, not from the page's event stream.
   'GET /api/git': ({ project }) => hub.gitView(project),
   'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
+  'GET /api/git/log': ({ project, skip, key }) => hub.gitLog(project, skip, key),   // the next page of the graph (?skip=N)
+  'GET /api/git/search': ({ project, q }) => hub.gitSearch(project, q),   // commits whose words, author or files match (?q=...)
   'GET /api/git/commit': ({ project, sha }) => hub.gitCommit(project, sha),   // the files one commit changed (a click on a commit in the panel)
   'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),
   // Decision 50: one decision's brief, for the card's pop-up (read only, like the state).
@@ -657,8 +660,8 @@ async function handle(req, res) {
     }
     // The git panel's own paths (GET /api/git/<project>, POST /api/git/<project>/refresh) name the project in the path.
         // (The bare POST /api/git/refresh also works, with the project in the body.)
-    const gitPath = /^\/api\/git\/(?!refresh$|commit$)([^/]+)(\/refresh|\/commit\/([0-9a-f]{7,40}))?$/.exec(url.pathname);
-    const key = `${req.method} ${gitPath ? (gitPath[3] ? '/api/git/commit' : gitPath[2] ? '/api/git/refresh' : '/api/git') : url.pathname}`;
+    const gitPath = /^\/api\/git\/(?!refresh$|commit$|log$|search$)([^/]+)(\/refresh|\/log|\/search|\/commit\/([0-9a-f]{7,40}))?$/.exec(url.pathname);
+    const key = `${req.method} ${gitPath ? (gitPath[3] ? '/api/git/commit' : gitPath[2] ? `/api/git/${gitPath[2].slice(1)}` : '/api/git') : url.pathname}`;
     const route = routes[key];
     if (route) {
       // Decision 47: every change needs a paired device's cookie (checked before the body is read), except the three

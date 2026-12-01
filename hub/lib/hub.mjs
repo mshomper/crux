@@ -322,6 +322,9 @@ export class Hub {
   }
   // The files one commit changed, and its patch (the panel's click on a commit, and Show diff).
   gitCommit(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.commitFiles(sha); }
+  // The next page of the graph, and a search over the whole history (the Git panel's "Show next 100" and its search box).
+  gitLog(name, skip, key) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.graphPage(skip, key ? String(key) : null); }
+  gitSearch(name, q) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.searchCommits(q); }
   gitDiff(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.diffText(sha); }
   async gitRefresh(name) {
     const p = this.project(String(name || ''));

@@ -16,6 +16,7 @@
 //  - the message has fixed fields only: never a commit message, PR title or body (anyone who can open a PR could write them), and a
 //    branch or check name only when it is plain characters.
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { jsonFile } from './safe-json.mjs';
 import { prReadiness } from './handoff-facts.mjs';
 
@@ -23,6 +24,9 @@ export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 1
 const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
 const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
 const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
+const GRAPH_PAGE = 100, SEARCH_MAX = 100, SEARCH_LEN = 80, SKIP_MAX = 20000;   // commits per page of the graph; most search hits shown; longest search; deepest page
+const refsKey = refs => createHash('sha1').update(refs.join('\n')).digest('hex').slice(0, 12);   // names the set of branches the graph was read from
+const LOG_FORMAT ='%H%x00%P%x00%an%x00%at%x00%s%x00%D';
 const KEEP_KEYS = 4000, KEEP_HUBMADE = 200, HUBMADE_MS = 14 * 24 * 3600e3, FEED_SHOWN = 100;
 
 // ---------- small pure helpers ----------
@@ -295,8 +299,10 @@ export class GitWatch {
     const graph = await tryStep('graph', async () => {
       const known = new Set((await this.run('git', ['for-each-ref', '--format=%(refname)'], this.dir)).split(/\r?\n/).filter(Boolean));
       const want = ['refs/remotes/origin/main', 'refs/remotes/origin/docs/decisions', ...prs.map(p => `refs/remotes/origin/${p.branch}`), ...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => `refs/heads/${w.branch}`)].filter(r => known.has(r));
+      this.graphRefs = [...new Set(want)];
+      st.graphKey = refsKey(this.graphRefs);
       if (!want.length) return [];
-      return parseLog(await this.run('git', ['log', '--date-order', '-n', '200', '--format=%H%x00%P%x00%an%x00%at%x00%s%x00%D', ...[...new Set(want)]], this.dir));
+      return parseLog(await this.run('git', ['log', '--date-order', '-n', String(GRAPH_PAGE), `--format=${LOG_FORMAT}`, ...this.graphRefs], this.dir));
     }, []);
     // 5. events
     const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
@@ -407,6 +413,62 @@ export class GitWatch {
     if (this.fileCache.size > 60) this.fileCache.delete(this.fileCache.keys().next().value);
     return res;
   }
+  // The next page of the graph: the same refs and order as the poll's first page, skipping what the page already holds.
+  // { skip, commits, more } (more: a full page came back, so there may be another).
+  // key: the graphKey the page was read with; a page asked for under another set of branches (a poll changed them) is refused as stale,
+  // so a skip counted against one set of branches is never read against another.
+  async graphPage(skip, key = null) {
+    const n = Number(skip);
+    if (!Number.isInteger(n) || n < 0 || n > SKIP_MAX) throw new Error('That is not a place in the history.');
+    const refs = this.graphRefs;
+    if (!refs?.length) return { skip: n, commits: [], more: false, key: refs ? refsKey(refs) : '' };
+    if (key && key !== refsKey(refs)) return { skip: n, commits: [], more: false, stale: true, key: refsKey(refs) };
+    const commits = parseLog(await this.run('git', ['log', '--date-order', '--skip', String(n), '-n', String(GRAPH_PAGE), `--format=${LOG_FORMAT}`, ...refs], this.dir));
+    if (this.graphRefs !== refs && refsKey(this.graphRefs || []) !== refsKey(refs)) return { skip: n, commits: [], more: false, stale: true, key: refsKey(this.graphRefs || []) };   // changed while git was reading
+    return { skip: n, commits, more: commits.length >= GRAPH_PAGE, key: refsKey(refs) };
+  }
+  // Search the whole history (every branch, local and remote) for commit titles and messages, authors and file names: up to 100 commits,
+  // newest first. Three git log calls through the repo queue (words, author, path), merged by sha. The text goes in as arguments, never
+  // through a shell; matching is case-insensitive and literal (-F), and a file name matches as a part of a path (glob characters escaped).
+  async searchCommits(q) {
+    const text = String(q ?? '').trim();
+    if (text.length < 2) throw new Error('Type at least two letters to search.');
+    if (text.length > SEARCH_LEN) throw new Error(`Keep the search under ${SEARCH_LEN} letters.`);
+    if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error('That search has characters git cannot take.');
+    // One search runs at a time. One typed while it runs waits, and a newer one replaces a waiting one (that one is told it was
+    // replaced), so typing never piles git calls up in the queue ahead of the poll.
+    if (this.searching) {
+      this.waiting?.reject(new Error('A newer search replaced this one.'));
+      return new Promise((resolve, reject) => { this.waiting = { text, resolve, reject }; });
+    }
+    return this.searchNow(text);
+  }
+  async searchNow(text) {
+    this.searching = true;
+    try { return await this.searchRun(text); }
+    finally {
+      this.searching = false;
+      const next = this.waiting; this.waiting = null;
+      if (next) this.searchNow(next.text).then(next.resolve, next.reject);
+    }
+  }
+  async searchRun(text) {
+    const base = ['log', '--branches', '--remotes', '--date-order', '-n', String(SEARCH_MAX), `--format=${LOG_FORMAT}`];
+    const glob = text.replace(/[\\*?[\]]/g, m => `\\${m}`);
+    const calls = [
+      [...base, '-i', '-F', `--grep=${text}`],
+      [...base, '-i', '-F', `--author=${text}`],
+      [...base, '--', `:(glob,icase)**/*${glob}*`, `:(glob,icase)**/*${glob}*/**`]
+    ];
+    const seen = new Map(), errors = [];
+    for (const args of calls) {
+      try { for (const c of parseLog(await this.run('git', args, this.dir))) if (!seen.has(c.sha)) seen.set(c.sha, c); }
+      catch (e) { errors.push(first(e)); }
+    }
+    if (errors.length === calls.length) throw new Error('Git could not search the history.');
+    const commits = [...seen.values()].sort((a, b) => b.at - a.at).slice(0, SEARCH_MAX).map(({ sha, author, at, subject }) => ({ sha, author, at, subject }));
+    return { q: text, commits, more: seen.size > SEARCH_MAX };
+  }
   // The patch of one commit as plain text, for the sandboxed "Show diff" page (cut at 400 KB).
   async diffText(sha) {
     const s = plainSha(sha); if (!s) throw new Error('That is not a commit.');
@@ -420,7 +482,7 @@ export class GitWatch {
     // whose push the hub saw): the page colours lanes and authors with it.
     const summaries = this.log.ofType('summary');
     const prs = this.state.prs.map(p => ({ ...p, ready: prReadiness({ number: p.number, branch: p.branch }, summaries) }));
-    return { ...this.state, prs, you: this.state.gh.login, gitUser: this.state.gitUser || null, owners: this.hubMade.owners(), feed, wakes: 'logged', paused: this.isPaused() };
+    return { ...this.state, prs, graphKey: this.state.graphKey || '', you: this.state.gh.login, gitUser: this.state.gitUser || null, owners: this.hubMade.owners(), feed, wakes: 'logged', paused: this.isPaused() };
   }
 }
 

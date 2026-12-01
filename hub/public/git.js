@@ -209,7 +209,33 @@ export function graphHTML(model, { sel = null, detail = '', project = '' } = {})
   if (si < 0) return seg(0, rows.length);
   return `${seg(0, si + 1)}<div class="gp-cgap" style="--gw:${L.gw}px"><div class="gp-gapsvg">${gapSVG(L, si)}</div>${detail}</div>${si + 1 < rows.length ? seg(si + 1, rows.length) : ''}`;
 }
-export const legendHTML = lanes => `<div class="gp-legend">${lanes.map(l => `<span style="--c:${l.color}"><i></i>${esc(l.name)}</span>`).join('')}</div>`;
+// The legend is also the filter: tap a branch to show only its commits, tap it again for all. The chosen one is lit, the others dim.
+export const legendHTML = (lanes, sel = null) => `<div class="gp-legend${sel && lanes.some(l => l.name === sel) ? ' picked' : ''}">${lanes.map(l => `<button type="button" data-act="lane" data-lane="${esc(l.name)}" aria-pressed="${l.name === sel}" class="${l.name === sel ? 'on' : ''}" style="--c:${l.color}" title="${l.name === sel ? 'Show every branch' : `Show only ${esc(l.name)}`}"><i></i>${esc(l.name)}</button>`).join('')}</div>`;
+// The graph with only one branch's commits (its own lane drawn alone); an unknown name changes nothing.
+export function filterLane(model, name) {
+  const i = name ? model.lanes.findIndex(l => l.name === name) : -1;
+  if (i < 0) return model;
+  return { lanes: [model.lanes[i]], rows: model.rows.filter(r => r.lane === i).map(r => ({ ...r, lane: 0 })) };
+}
+// Pages of the graph put together, newest first, each commit once.
+export function mergeGraph(first = [], more = []) {
+  const seen = new Set(), out = [];
+  for (const c of [...first, ...more]) if (!seen.has(c.sha)) { seen.add(c.sha); out.push(c); }
+  return out;
+}
+export const PAGE = 100, SEARCH_MIN = 2, SEARCH_LEN = 80, SKIP_MAX = 20000;   // SKIP_MAX is the deepest page the server reads (lib/git-watch.mjs)
+export const moreHTML = (loading = false) => `<div class="gp-more"><button class="gp-btn" data-act="morelog"${loading ? ' disabled' : ''}>${loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>`;
+// The search box in the Branches head: matches commit titles, authors and file names over the whole history.
+export const searchHTML = query => `<div class="gp-search">${icon('search')}<input type="search" data-search maxlength="${SEARCH_LEN}" placeholder="Search titles, authors, files" aria-label="Search the history" autocomplete="off" spellcheck="false" value="${esc(query)}">${query ? `<button type="button" data-act="clear" aria-label="Clear the search" title="Clear the search">${icon('x')}</button>` : ''}</div>`;
+// Search results as plain rows (a click opens the commit's files, as in the graph). res: null | { loading } | { error } | { commits, more }.
+export function hitsHTML(res, { sel = null, detail = '', state = null } = {}) {
+  if (!res || res.loading) return '<p class="gp-none">Searching…</p>';
+  if (res.error) return `<p class="gp-none">${esc(res.error)}</p>`;
+  if (!res.commits.length) return '<p class="gp-none">Nothing in the history matches.</p>';
+  const rows = res.commits.map(c => `<div class="gp-hit${sel === c.sha ? ' sel' : ''}" data-act="hit" data-sha="${esc(c.sha)}" role="button" tabindex="0">
+      <span class="gp-s">${esc(c.subject)}</span><span class="gp-author${authorName(c.author, state) === 'You' ? ' you' : ''}"><i></i>${esc(authorName(c.author, state))}</span><span class="gp-time">${esc(timeShort(c.at))}</span></div>${sel === c.sha ? detail : ''}`).join('');
+  return rows + (res.more ? `<p class="gp-hits-note">Showing the newest ${res.commits.length}. Narrow the search to see others.</p>` : '');
+}
 export function commitDetailHTML(row, files, { project = '', lane = null } = {}) {
   const list = files?.files;
   const max = list?.length ? Math.max(1, ...list.map(f => f.add + f.del)) : 1;
@@ -236,16 +262,77 @@ export function activityHTML(state, { shown = 7, now = Date.now() } = {}) {
 }
 
 // ---------- the panel ----------
-const POLL_OPEN_MS = 30000;
+const POLL_OPEN_MS = 30000, SEARCH_WAIT_MS = 350;
 export class GitPanel {
   // root: the #git aside. project(): the current project object ({ name }). agents(): its agents. cards(): its open question cards.
   // get(path) / post(path, body) -> json. answer(cardId, index, text), openThread(). toast(msg). now(): the clock.
   constructor({ root, project, agents = () => [], cards = () => [], get, post, answer, openThread, toast = () => { }, now = () => Date.now(), timers = { setInterval, clearInterval } }) {
-    Object.assign(this, { root, project, agents, cards, get, post, answer, openThread, toast, now, timers });
-    this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.closed = new Set(['wt']); this.actsShown = 7;
+    Object.assign(this, { root, project, agents, cards, get, post, answer, openThread, toast, now, timers: { setTimeout: (...a) => setTimeout(...a), clearTimeout: t => clearTimeout(t), ...timers } });
+    this.resetProject(); this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.closed = new Set(['wt']); this.actsShown = 7;
     this.pollTimer = null; this.tickTimer = null; this.busy = false;
     root.addEventListener('click', e => this.click(e));
-    root.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-act="commit"]')) { e.preventDefault(); this.click(e); } });
+    root.addEventListener('keydown', e => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-act="commit"], [data-act="hit"]')) { e.preventDefault(); this.click(e); }
+      else if (e.key === 'Escape' && e.target.matches?.('[data-search]') && this.query) { e.preventDefault(); this.setQuery(''); }
+    });
+    root.addEventListener('input', e => { if (e.target.matches?.('[data-search]')) this.typed(e.target.value); });
+  }
+  // What belongs to one project's view: the extra pages of the graph, the branch filter, the search and what is open.
+  // The epoch and the search counter only ever count up, so a reply that left for one project can never be taken for another's.
+  resetProject() {
+    this.epoch = (this.epoch || 0) + 1; this.searchSeq = (this.searchSeq || 0) + 1;
+    this.extra = []; this.extraSig = null; this.moreFlag = null; this.loadingMore = false; this.lane = null; this.query = ''; this.results = null;
+    this.timers?.clearTimeout?.(this.searchTimer); this.searchTimer = null;
+    this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set();
+  }
+  // Called wherever the panel is touched: when the project is not the one the panel holds, its view is reset at that moment.
+  sync() {
+    const name = this.name();
+    if (this.loadedFor === name) return false;
+    this.data = null; this.resetProject(); this.loadedFor = name; return true;
+  }
+  // Typing: the box keeps what is typed; the search runs a moment after the last key; an empty box returns to the graph at once.
+  typed(v) {
+    this.sync();
+    this.query = String(v || '').slice(0, SEARCH_LEN);
+    this.timers.clearTimeout(this.searchTimer); this.searchTimer = null;
+    if (!this.query.trim()) { this.results = null; this.searchSeq++; return this.render(); }
+    this.searchTimer = this.timers.setTimeout(() => { this.searchTimer = null; this.runSearch(); }, SEARCH_WAIT_MS);
+  }
+  setQuery(v) { this.query = v; this.timers.clearTimeout(this.searchTimer); this.searchTimer = null; if (!v) { this.results = null; this.searchSeq++; } this.sel = null; this.render(); }
+  async runSearch() {
+    this.sync();
+    const name = this.name(), ep = this.epoch, q = this.query.trim(), seq = ++this.searchSeq;
+    if (q.length < SEARCH_MIN) { this.results = { error: `Type at least ${SEARCH_MIN} letters to search.` }; this.sel = null; return this.render(); }
+    this.results = { loading: true }; this.sel = null; this.render();
+    let res;
+    try { res = await this.get(`/api/git/${encodeURIComponent(name)}/search?q=${encodeURIComponent(q)}`); }
+    catch (e) { res = { error: e.message || 'The search did not work.' }; }
+    this.sync();
+    if (this.epoch !== ep || seq !== this.searchSeq) return;   // the project or the words changed meanwhile
+    this.results = res; this.render();
+  }
+  // The pages after the first are only good for the first page they were read against: the branches shown and where the first page ends
+  // (a new commit moves everything down, and a page read before it would leave a gap). Otherwise they are dropped and Show next 100 comes back.
+  sig() { const g = this.data?.graph || []; return `${this.data?.graphKey || ''}|${g.length ? g[g.length - 1].sha : ''}`; }
+  graphRows() {
+    if (this.extra.length && this.extraSig !== this.sig()) { this.extra = []; this.extraSig = null; this.moreFlag = null; }
+    return mergeGraph(this.data?.graph, this.extra);
+  }
+  hasMore() { return this.graphRows().length < SKIP_MAX && (this.moreFlag ?? ((this.data?.graph?.length || 0) >= PAGE)); }
+  async loadMore() {
+    this.sync();
+    if (this.loadingMore) return;
+    const name = this.name(), ep = this.epoch, skip = this.graphRows().length, sig = this.sig(), key = this.data?.graphKey || '';
+    this.loadingMore = true; this.render();
+    try {
+      const r = await this.get(`/api/git/${encodeURIComponent(name)}/log?skip=${skip}&key=${encodeURIComponent(key)}`);
+      this.sync();
+      if (this.epoch !== ep) return;
+      if (r.stale || this.sig() !== sig) { this.extra = []; this.extraSig = null; this.moreFlag = null; }   // the branches or the first page moved on: start over
+      else { this.extra = mergeGraph(this.extra, r.commits || []); this.extraSig = sig; this.moreFlag = !!r.more; }
+    } catch (e) { if (this.epoch === ep) this.toast(e.message || 'Could not read more of the history.'); }
+    finally { if (this.epoch === ep) { this.loadingMore = false; this.render(); } }
   }
   name() { return this.project()?.name || ''; }
   // The panel was opened or closed.
@@ -257,16 +344,18 @@ export class GitPanel {
   }
   async load({ refresh = false } = {}) {
     const name = this.name(); if (!name) return;
-    if (this.loadedFor !== name) { this.data = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.loadedFor = name; this.render(); }
+    if (this.sync()) this.render();
+    const ep = this.epoch;
     let data = null, error = null;
     try { data = refresh ? await this.post(`/api/git/${encodeURIComponent(name)}/refresh`, {}) : await this.get(`/api/git/${encodeURIComponent(name)}`); }
     catch (e) { error = e.message || 'Could not read the git state.'; }
-    if (this.name() !== name) return;   // the project changed while this was in flight: its reply is not for what is shown now
+    this.sync();
+    if (this.epoch !== ep) return;   // the project changed while this was in flight: its reply is not for what is shown now
     if (error) this.error = error; else { this.data = data; this.error = null; }
     this.render();
   }
   rerender() { if (this.data) this.render(); }
-  model() { return buildLanes({ graph: this.data.graph, prs: this.data.prs, worktrees: this.data.worktrees, owners: this.data.owners || {}, agents: this.agents(), runs: this.data.runs, you: this.data }); }
+  model() { return buildLanes({ graph: this.graphRows(), prs: this.data.prs, worktrees: this.data.worktrees, owners: this.data.owners || {}, agents: this.agents(), runs: this.data.runs, you: this.data }); }
   q(sel) { return this.root.querySelector(sel); }
   renderMainLine() {
     const el = this.q('#git-mainline'); if (!el || !this.data || this.data.watching === false) return;
@@ -276,6 +365,7 @@ export class GitPanel {
   }
   render() {
     const body = this.q('#git-body'); if (!body) return;
+    this.sync();
     const d = this.data;
     this.q('#git-project').textContent = this.name();
     if (!d) { body.innerHTML = `<p class="gp-none">${esc(this.error || 'Reading the git state…')}</p>`; this.q('#git-mainline').innerHTML = ''; return; }
@@ -283,17 +373,28 @@ export class GitPanel {
     const keep = body.scrollTop;
     const plates = prPlates(d.prs, this.cards());
     const model = this.model(), wts = worktreeRows(d, { owners: d.owners, agents: this.agents() });
-    const si = this.sel ? model.rows.find(r => r.sha === this.sel) : null;
-    const detail = si ? commitDetailHTML(si, this.files.get(si.sha), { project: this.name(), lane: model.lanes[si.lane] }) : '';
+    const searching = !!this.query.trim();
+    if (this.lane && !model.lanes.some(l => l.name === this.lane)) this.lane = null;   // that branch is gone
+    const shown = filterLane(model, this.lane);
+    const hit = searching && this.sel ? (this.results?.commits || []).find(c => c.sha === this.sel) : null;
+    const si = hit ? { ...hit, author: authorName(hit.author, d) } : this.sel && !searching ? shown.rows.find(r => r.sha === this.sel) : null;
+    const detail = si ? commitDetailHTML(si, this.files.get(si.sha), { project: this.name(), lane: hit ? null : shown.lanes[si.lane] }) : '';
+    const graphBody = searching ? hitsHTML(this.results, { sel: this.sel, detail, state: d })
+      : graphHTML(shown, { sel: si ? this.sel : null, detail, project: this.name() }) + (this.hasMore() ? moreHTML(this.loadingMore) : '');
+    const graphSum = searching ? (this.results?.commits ? `${this.results.commits.length}${this.results.more ? '+' : ''} found` : 'searching') : this.lane ? `only ${this.lane}` : `${model.lanes.length === 1 ? 'main' : `main + ${model.lanes.length - 1} more`}`;
+    const focus = body.querySelector?.('[data-search]'), keepFocus = !!focus && this.root.ownerDocument?.activeElement === focus, caret = keepFocus ? focus.selectionStart : 0;
     const note = reachNote(d, this.now());
     const sec = (id, label, sum, inner, extra = '') => `<div class="gp-sec${this.closed.has(id) ? ' closed' : ''}" data-sec="${id}"><button class="gp-sec-head" data-act="sec" aria-expanded="${!this.closed.has(id)}"><span class="lbl">${label}</span><span class="sum">${esc(sum)}</span>${icon('chev', 'chev')}</button><div class="gp-sec-body"><div><div class="gp-inner">${extra}${inner}</div></div></div></div>`;
     const html = (note ? `<p class="gp-note">${icon('warn')}<span>${esc(note)}</span></p>` : '')
       + (this.error ? `<p class="gp-note">${icon('warn')}<span>${esc(this.error)}</span></p>` : '')
       + sec('pr', 'Pull requests', prSummary(d, plates), prsHTML(d, { plates, open: this.openPR, agents: this.agents(), answering: this.answering }))
-      + sec('graph', 'Branches', `${model.lanes.length === 1 ? 'main' : `main + ${model.lanes.length - 1} more`}`, graphHTML(model, { sel: this.sel, detail, project: this.name() }), legendHTML(model.lanes))
+      + sec('graph', 'Branches', graphSum, graphBody, searchHTML(this.query) + (searching ? '' : legendHTML(model.lanes, this.lane)))
       + sec('wt', 'Worktrees', worktreeSummary(wts), worktreesHTML(wts))
       + sec('act', 'GitHub activity', 'every 90 s', activityHTML(d, { shown: this.actsShown, now: this.now() }), `<div class="gp-rule"><span class="gp-woke">${icon('wake')}</span> ${esc(WAKE_RULE)}</div>`);
-    if (body.dataset.html !== html) { body.dataset.html = html; body.innerHTML = html; body.scrollTop = keep; }
+    if (body.dataset.html !== html) {
+      body.dataset.html = html; body.innerHTML = html; body.scrollTop = keep;
+      if (keepFocus) { const inp = body.querySelector('[data-search]'); if (inp) { inp.focus(); inp.setSelectionRange?.(caret, caret); } }   // typing is not interrupted by a redraw
+    }
     this.renderMainLine();
   }
   async click(e) {
@@ -311,15 +412,20 @@ export class GitPanel {
       catch (err) { this.answering.delete(key); this.render(); this.toast(err?.message || 'The answer did not go through.'); }
       return;
     }
-    if (act === 'commit') {
-      const sha = t.dataset.sha, name = this.name();
+    if (act === 'lane') { const n = t.dataset.lane; this.lane = this.lane === n ? null : n; this.sel = null; return this.render(); }
+    if (act === 'morelog') return this.loadMore();
+    if (act === 'clear') return this.setQuery('');
+    if (act === 'commit' || act === 'hit') {
+      this.sync();
+      const sha = t.dataset.sha, name = this.name(), ep = this.epoch;
       this.sel = this.sel === sha ? null : sha;
       this.render();
       if (this.sel && !this.files.has(sha)) {
         let got;
         try { got = await this.get(`/api/git/${encodeURIComponent(name)}/commit/${sha}`); }
         catch (err) { got = { error: err.message || 'Could not read the files.' }; }
-        if (this.name() !== name) return;
+        this.sync();
+        if (this.epoch !== ep) return;
         this.files.set(sha, got);
         if (this.sel === sha) this.render();
       }
