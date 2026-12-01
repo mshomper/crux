@@ -24,7 +24,7 @@ export class Secrets {
   constructor({ env = process.env, file = join(dataDir(env), 'secrets.json'), protector = defaultProtector() } = {}) { Object.assign(this, { env, file, protector }); }
   // secrets.json goes through the settings guard (lib/safe-json.mjs): a damaged one is kept with a copy, read as the last good
   // content (nothing at start), and never written over.
-  get json() { return jsonFile(this.file, { kind: 'object', label: 'Saved API key' }); }
+  get json() { return jsonFile(this.file, { kind: 'object', label: 'Saved API key', lastGoodCopy: false }); }   // no copy: a key an earlier version left in the clear must not be kept in a second file
   read() { return this.json.load() || {}; }
   // The key, opened. Only when it is about to be used (start, a switch), never for a page.
   get apiKey() {

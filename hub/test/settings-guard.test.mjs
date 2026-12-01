@@ -305,3 +305,56 @@ test('push-subscriptions.json, desk-followups.json and vapid.json: damaged are k
   q.saveFollow?.();
   assert.equal(readFileSync(follow, 'utf8'), '[{');
 });
+
+// ---------- review of #155 ----------
+test('an empty file where there was content is damaged (a truncation), never a fresh start; with nothing to lose it stays fine', t => {
+  const dir = makeTmp('crux-em-', t), f = join(dir, 'settings.json');
+  writeFileSync(f, '');
+  assert.equal(jsonFile(f, { kind: 'object' }).load(), undefined, 'a brand-new empty file holds nothing to lose');
+  assert.equal(damage.list().length, 0);
+  // a good value in memory
+  forgetJsonFiles();
+  writeFileSync(f, JSON.stringify({ a: 1 }));
+  const j = jsonFile(f, { kind: 'object' }); j.load();
+  writeFileSync(f, '  \n');
+  assert.deepEqual(j.load(), { a: 1 }); assert.equal(j.damaged, true); assert.match(j.reason, /empty/);
+  assert.throws(() => j.write({ a: 2 }), DamagedFileError);
+  assert.equal(readFileSync(f, 'utf8'), '  \n', 'not written over');
+  // a last-good copy beside it, found at a damaged start
+  forgetJsonFiles();
+  writeFileSync(f, JSON.stringify({ paused: true })); jsonFile(f).write({ paused: true, b: 2 });   // the first write kept the file as it was
+  writeFileSync(f, '');
+  forgetJsonFiles();
+  const s = new HubSettings({ dir });
+  assert.equal(damage.list().length, 1);
+  assert.throws(() => s.set({ idleFloorPct: 9 }), DamagedFileError);
+});
+
+test('a busy file (EBUSY, EPERM, EACCES) is read again before it is called damaged', () => {
+  const busy = code => Object.assign(new Error(code), { code });
+  let calls = 0;
+  const flaky = (n, code) => () => { if (++calls <= n) throw busy(code); return '{"a":1}'; };
+  for (const code of ['EBUSY', 'EPERM', 'EACCES']) {
+    calls = 0;
+    assert.deepEqual(readJson('x.json', { readFile: flaky(2, code), wait: () => { } }).value, { a: 1 }, `${code} twice, then readable`);
+    assert.equal(calls, 3);
+  }
+  calls = 0;
+  const r = readJson('x.json', { readFile: flaky(99, 'EBUSY'), wait: () => { } });
+  assert.deepEqual([r.ok, r.damaged, calls], [false, true, 3], 'still busy after three tries: damaged');
+  calls = 0;
+  assert.equal(readJson('x.json', { readFile: () => { calls++; throw busy('ENOENT'); }, wait: () => { } }).missing, true);
+  assert.equal(calls, 1, 'a missing file is not retried');
+  calls = 0;
+  readJson('x.json', { readFile: () => { calls++; throw busy('EISDIR'); }, wait: () => { } });
+  assert.equal(calls, 1, 'other errors are not retried');
+});
+
+test('secrets.json keeps no last-good copy: a legacy clear-text key is not copied', t => {
+  const dir = makeTmp('crux-sc-', t), f = join(dir, 'secrets.json');
+  writeFileSync(f, JSON.stringify({ anthropicApiKey: KEY }));
+  const s = new Secrets({ env: {}, file: f, protector: fakeProtector });
+  s.save(KEY); s.save(KEY);
+  assert.deepEqual(readdirSync(dir), ['secrets.json'], 'no copy of the clear-text version, and no temp file');
+  assert.ok(!('anthropicApiKey' in JSON.parse(readFileSync(f, 'utf8'))), 'and the clear key is gone from the file itself');
+});

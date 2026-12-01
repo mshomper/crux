@@ -21,12 +21,19 @@ const KINDS = { object: v => !!v && typeof v === 'object' && !Array.isArray(v), 
 const KIND_WORDS = { object: 'a JSON object', array: 'a JSON list' };
 
 // { ok, value, damaged, missing?, empty?, error? }. kind: 'object' | 'array' | undefined (any JSON).
-export function readJson(file, { kind } = {}) {
+// A read that fails because the file is busy (a virus scanner, an indexer, an editor holds it for a moment) is tried again a few times
+// before the file is called damaged, so a lock never raises a banner and a phone notice. readFile and wait are for tests.
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const sleepMs = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export function readJson(file, { kind, readFile = readFileSync, tries = 3, wait = sleepMs } = {}) {
   let text;
-  try { text = readFileSync(file, 'utf8'); }
-  catch (e) {
-    if (e?.code === 'ENOENT') return { ok: true, value: undefined, damaged: false, missing: true };
-    return { ok: false, value: undefined, damaged: true, error: `it cannot be read (${e?.code || e?.message})` };
+  for (let i = 1; ; i++) {
+    try { text = readFile(file, 'utf8'); break; }
+    catch (e) {
+      if (e?.code === 'ENOENT') return { ok: true, value: undefined, damaged: false, missing: true };
+      if (i < tries && BUSY.has(e?.code)) { wait(30 * i); continue; }
+      return { ok: false, value: undefined, damaged: true, error: `it cannot be read (${e?.code || e?.message})` };
+    }
   }
   text = noBom(text);
   if (!text.trim()) return { ok: true, value: undefined, damaged: false, empty: true };   // nothing in it to lose
@@ -116,7 +123,12 @@ export class JsonFile {
 
   // Read it again. Returns the value, or the last good one while the file is damaged (undefined when there never was one).
   load() {
-    const r = readJson(this.file, { kind: this.kind });
+    let r = readJson(this.file, { kind: this.kind });
+    // An empty file where there was content (a good value in memory, or a last-good copy beside it) is a truncation, not a fresh start:
+    // damaged, so defaults never take its place and a save never writes over it. With nothing to lose it stays fine.
+    if (r.ok && r.empty && (this.lastGood !== undefined || (this.lastGoodCopy && readJson(lastGoodName(this.file), { kind: this.kind }).value !== undefined))) {
+      r = { ok: false, value: undefined, damaged: true, error: 'it is empty' };
+    }
     if (r.ok) {
       this.lastGood = r.value; this.fromCopy = false;
       if (this.entry) { this.entry = null; damage.leave(this.file); }
