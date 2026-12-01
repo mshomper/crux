@@ -35,7 +35,7 @@ export const HANDOFF_NUMBERS = {
 // Permission levels (decisions 34 and 45). 'standard' is shown as Ask. Trusted is set only from the hub page.
 export const LEVELS = ['standard', 'auto', 'trusted'];
 // The one-shot permission check per project (decision 66): off (the orchestrator answers, as before), shadow (it runs
-// beside the orchestrator and only logs), on (it answers allow, deny or escalate to you; the orchestrator is asked only when it gives no valid answer).
+// beside the orchestrator and only logs), on (it answers allow or deny; when it is not sure, or gives no valid answer, the orchestrator is asked first, and you after it).
 export const CHECK_MODES = ['off', 'shadow', 'on'];
 // Outside models per project (expedition 20261117): off (default), local (only a model on this machine), any.
 // Kept only here, never read from a repo file.

@@ -114,7 +114,13 @@ test('on: escalate works as for any request; a script that loads another file is
   const esc = setup({ tracked: [], replies: [{ answer: 'escalate', reason: 'would change the live hub' }] });
   const pe = ask(esc.hub, esc.p, esc.w, 'node scripts/x.mjs');
   await settle();
-  assert.equal(last(esc.p, 'approval_escalated').by, CHECK_NAME);
+  // decision 88: an escalate goes to the orchestrator first; a card for you comes when it escalates too
+  assert.equal(esc.p.log.ofType('approval_escalated').length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0][1], /\[Permission request .*not sure: would change the live hub/s);
+  esc.hub.answerPermission(esc.p, esc.orch, last(esc.p, 'approval').approval, 'escalate', 'not mine');
+  assert.equal(last(esc.p, 'approval_escalated').by, esc.orch.name);
+  sent.length = 0;
   esc.hub.answerApproval(last(esc.p, 'approval').approval, true);
   assert.equal((await pe).behavior, 'allow');
   // a script that loads another file: nothing holds the model's allow back any more (decision 73)

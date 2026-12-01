@@ -1474,7 +1474,7 @@ export class Hub {
     this.notice(p, 'orchestrator', {
       off: `${who} turned the permission check off for ${p.name}: workers' unclear requests come to the orchestrator first, as before.`,
       shadow: `${who} put the permission check in shadow mode for ${p.name}: it reads each request beside the orchestrator and only logs what it would have said. You still answer as before.`,
-      on: `${who} turned the permission check on for ${p.name}: a one-shot model check answers workers' unclear requests instead of you, with allow, deny or escalate (an escalation goes to {{who}}). You are asked only when it gives no valid answer, and its denials and escalations are noted for you at your next turn. Hard stops still come to {{who}}.`
+      on: `${who} turned the permission check on for ${p.name}: a one-shot model check answers workers' unclear requests instead of you, with allow, deny or escalate (an escalation goes to the orchestrator first, as a request it can answer). You are asked only when the orchestrator escalates, does not answer in time or is held by a card of its own, or none is running, and its denials and escalations are noted for you at your next turn. Hard stops still come to {{who}}.`
     }[mode]);
     // Requests the orchestrator or the check hold now are not taken back: they finish where they are.
     return mode;
@@ -1582,9 +1582,12 @@ export class Hub {
       this.noteCheck(p, 'denied', a, reason, id);
       return a.finish({ behavior: 'deny', message: `The permission check declined: ${reason}` }, `denied by ${CHECK_NAME}`);
     }
-    // Escalate: a card for you. The orchestrator gets no note for it: a note has no request id, so it could not answer it,
-    // and the request is not the orchestrator's to answer (it is already with you). Never a message without an id.
-    return this.escalate(id, reason, CHECK_NAME);
+    // Escalate (decision 88): not sure, so the orchestrator is asked first, as an answerable "[Permission request <id>]" with
+    // the check's reason. It reaches you only when the orchestrator escalates or does not answer in time (the original timer),
+    // when the orchestrator is blocked on a card of its own (R013), or when none is running.
+    const why = `The permission check was not sure: ${reason}`;
+    if (orch) return this.fallBackToOrchestrator(id, a, orch, why, extra);
+    return this.escalate(id, `${why}, and no orchestrator is running`, CHECK_NAME);
   }
 
   // Does this orchestrator have a hard-stop card of its own waiting for you (so it cannot read anything else)?
@@ -1715,7 +1718,7 @@ export class Hub {
     // jump to your phone just because it was asleep. It still comes to you on escalate or after the timeout.
     const orch = this.liveOrchestrator(p);
     // Decisions 66 and 73: with the permission check on for this project, it answers instead of the orchestrator, even when no
-    // orchestrator is running (an escalate comes to you, as the orchestrator's would). In shadow mode the orchestrator answers as before and the
+    // orchestrator is running (an escalate goes to the orchestrator first, decision 88; to you when none runs). In shadow mode the orchestrator answers as before and the
     // check runs beside it, only logging.
     // Never a connector (mail, calendar, drive) or any other MCP tool: R006 keeps those with the orchestrator or you, and
     // their content is not sent to a model for a verdict. They go to the orchestrator as before, even in shadow mode.
