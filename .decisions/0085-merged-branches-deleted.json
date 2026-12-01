@@ -1,0 +1,66 @@
+{
+ "id": 85,
+ "slug": "merged-branches-deleted",
+ "title": "Should merged branches be deleted?",
+ "date": "2026-12-01",
+ "mode": "quick",
+ "lenses": [
+  "architecture"
+ ],
+ "status": "decided",
+ "lead": "Should merged branches be deleted, on the PC and on GitHub, while unmerged ones stay protected? Matt decided yes: it's what most git users do, and nothing is lost because the work lives on in main.",
+ "for_you": [
+  "Merged branches go away by themselves: GitHub deletes them after a merge (switched on for crux), and the hub deletes a retired worker's local branch once its work is merged",
+  "Agents never delete a branch that isn't merged; only you do, from the Git panel, after it shows what would be lost",
+  "Force-pushes and history rewrites stay forbidden",
+  {
+   "text": "GitHub can restore a deleted branch from its merged pull request",
+   "kind": "undo"
+  }
+ ],
+ "context": "Until now Matt's rule was never to delete branches, and the hub's fixed stops (decisions 22, 34 and 45) send every branch deletion to him. His Git panel plan (decision 84) removes a retired worker's local branch once it is merged. Matt asked (2026-12-01) whether power users keep merged branches; they generally don't. On 2026-12-01 the orchestrator switched on GitHub's 'delete head branches after merge' setting for crux at Matt's request. This amends the fixed stop 'branch deletion' in decisions 22, 34 and 45: deleting a merged branch is allowed; deleting an unmerged branch stays a stop.",
+ "depends_on": [
+  22,
+  34,
+  45,
+  84
+ ],
+ "conflicts": [
+  22,
+  34,
+  45
+ ],
+ "options": [
+  {
+   "key": "A",
+   "name": "Delete merged branches, protect unmerged ones",
+   "summary": "Merged branches are deleted locally (git branch -d, which refuses unmerged work, or after the PR shows merged) and on GitHub (auto-delete after merge). Agents never delete an unmerged branch; Matt does, from the Git panel, after it names what is lost. Force-push and history rewrites are unchanged.",
+  "pros": [
+   "Branch lists stay short",
+   "Nothing merged is lost; GitHub keeps a Restore button"
+  ],
+  "cons": [
+   "The hub's branch-deletion stop must tell merged from unmerged"
+  ],
+  "effort": "Small, built inside decision 84's worktree cleanup",
+  "source": "Matt, 2026-12-01; common git practice"
+ }
+ ],
+ "criteria": [],
+ "recommended": "A",
+ "recommendation": "A.",
+ "confidence": "high",
+ "change_mind": "",
+ "chosen": "A",
+ "reason": "Matt, 2026-12-01: change the standing rule for all projects.",
+ "decided_on": "2026-12-01",
+ "superseded_by": null,
+ "challenge": null,
+ "settles": [
+  {
+   "key": "branch deletion",
+   "value": "merged branches are deleted (locally and by GitHub's auto-delete after merge); agents never delete an unmerged branch, only the human does after seeing what is lost; force push and history rewrites stay forbidden"
+  }
+ ],
+ "images": []
+}
