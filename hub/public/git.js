@@ -73,7 +73,10 @@ const ciIcon = ci => (ci === 'passing' ? icon('check', 'gp-ok') : ci === 'failin
 // Lanes: main first (the first-parent line of origin/main), then docs/decisions, then each open PR's branch and each worker worktree's
 // branch; commits on none of them (merged and deleted branches) share anonymous lanes. A lane takes the model hue of the agent that
 // owns the branch (owners: branch -> agent name, from what the hub saw it push). agents: [{ name, model, modelSeen }].
-export function buildLanes({ graph = [], prs = [], worktrees = [], owners = {}, agents = [], runs = [] } = {}) {
+// Whether a name from GitHub or from git is you: your GitHub login or the repo's git user (state.you, state.gitUser). One label everywhere.
+export const isYou = (name, state) => !!name && [state?.you, state?.gitUser].some(n => n && String(n).toLowerCase() === String(name).toLowerCase());
+export const authorName = (name, state) => (isYou(name, state) ? 'You' : name);
+export function buildLanes({ graph = [], prs = [], worktrees = [], owners = {}, agents = [], runs = [], you = null } = {}) {
   const bySha = new Map(graph.map(c => [c.sha, c]));
   const tipOf = new Map();
   for (const c of graph) for (const r of c.refs || []) { if (/^tag:|origin\/HEAD$/.test(r)) continue; const b = normRef(r); if (b && b !== 'HEAD' && !tipOf.has(b)) tipOf.set(b, c.sha); }
@@ -98,7 +101,7 @@ export function buildLanes({ graph = [], prs = [], worktrees = [], owners = {}, 
   const ciBy = new Map();
   for (const p of prs) if (p.headSha) ciBy.set(p.headSha, p.ci);
   for (const r of runs || []) if (r.headSha && !ciBy.has(r.headSha)) ciBy.set(r.headSha, String(r.status).toLowerCase() !== 'completed' ? 'pending' : String(r.conclusion).toLowerCase() === 'success' ? 'passing' : 'failing');
-  const rows = graph.map(c => ({ sha: c.sha, lane: laneOf.get(c.sha) ?? 0, parents: c.parents, subject: c.subject, author: c.author, at: c.at, merge: c.parents.length > 1,
+  const rows = graph.map(c => ({ sha: c.sha, lane: laneOf.get(c.sha) ?? 0, parents: c.parents, subject: c.subject, author: authorName(c.author, you), at: c.at, merge: c.parents.length > 1,
     tips: [...new Set((c.refs || []).filter(r => !/^tag:|origin\/HEAD$/.test(r)).map(normRef))].filter(b => tipOf.get(b) === c.sha), ci: ciBy.get(c.sha) || null }));
   return { lanes, rows };
 }
@@ -134,8 +137,8 @@ const gapSVG = (L, atRow, row = ROW) => {
 
 // ---------- activity ----------
 // One line of the feed from one git_event: fixed words and the fixed fields only.
-export function activityLine(ev, { you = null, owners = {}, now = Date.now() } = {}) {
-  const who = ev.actor === 'you' ? 'You' : ev.hubMade ? (owners[ev.ref] || 'An agent') : ev.actor && ev.actor !== 'unknown' ? ev.actor : 'Someone';
+export function activityLine(ev, { you = null, gitUser = null, owners = {}, now = Date.now() } = {}) {
+  const who = ev.actor === 'you' || isYou(ev.actor, { you, gitUser: gitUser }) ? 'You' : ev.hubMade ? (owners[ev.ref] || 'An agent') : ev.actor && ev.actor !== 'unknown' ? ev.actor : 'Someone';
   const ref = ev.ref ? `<span class="gp-mono">${esc(ev.ref)}</span>` : '';
   const sha = ev.sha ? `<span class="gp-mono">${esc(ev.sha)}</span>` : '';
   const T = {
@@ -147,7 +150,7 @@ export function activityLine(ev, { you = null, owners = {}, now = Date.now() } =
     pr_closed: { i: 'x', tx: `closed <b>#${esc(ev.pr)}</b> ${ref ? `(${ref})` : ''}` },
     ci_failed: { i: 'x', cls: 'gp-fail', tx: `${ev.pr ? `failed on <b>#${esc(ev.pr)}</b> ${ref}` : 'failed on main'}${ev.run ? ` · run ${esc(ev.run)}` : ''}`, who: 'CI' }
   }[ev.kind] || { i: 'dot', tx: esc(ev.kind || 'event') };
-  return { key: ev.key, icon: T.i, cls: T.cls || '', who: T.who || who, you: !T.who && ev.actor === 'you', html: T.tx, at: timeShort(ev.at || ev.ts, now), wake: !!ev.wouldWake && !ev.seeded };
+  return { key: ev.key, icon: T.i, cls: T.cls || '', who: T.who || who, you: !T.who && who === 'You', html: T.tx, at: timeShort(ev.at || ev.ts, now), wake: !!ev.wouldWake && !ev.seeded };
 }
 
 // ---------- worktrees ----------
@@ -167,14 +170,14 @@ export const worktreeSummary = rows => `${rows.length}${rows.some(r => r.holds) 
 
 // ---------- drawing ----------
 const chip = c => `<span class="gp-chip ${c.tone || ''}">${esc(c.text)}</span>`;
-export function prsHTML(state, { plates = new Map(), open = new Set(), agents = [] } = {}) {
+export function prsHTML(state, { plates = new Map(), open = new Set(), agents = [], answering = new Set() } = {}) {
   const prs = state?.prs || [];
   if (!prs.length) return '<p class="gp-none">No open pull requests.</p>';
   return prs.map(p => {
     const plate = plates.get(p.number), isOpen = open.has(p.number);
     const ag = (state.owners || {})[p.branch] ? agents.find(a => a.name === state.owners[p.branch]) : null;
     // Agents share your GitHub login, so the agent the hub saw push the branch comes first; "You" only when nobody owns it.
-    const by = (state.owners || {})[p.branch] || (p.author && p.author === state.you ? 'You' : p.author || '');
+    const by = (state.owners || {})[p.branch] || authorName(p.author || '', state);
     const color = (ag && hueOf(modelOf(ag))) || 'var(--muted)';
     return `<div class="gp-pr${plate ? ' you' : ''}${isOpen ? ' open' : ''}" data-pr="${p.number}">
       <button class="gp-pr-top" data-act="pr" aria-expanded="${isOpen}"><span class="gp-pr-num">#${p.number}</span>
@@ -183,7 +186,7 @@ export function prsHTML(state, { plates = new Map(), open = new Set(), agents = 
       <div class="gp-pr-detail"><div><div class="gp-pad">
         ${p.checks?.length ? `<ul class="gp-checks">${p.checks.map(c => `<li>${ciIcon(checkState(c))}${esc(c.name)}</li>`).join('')}</ul>` : '<p class="gp-ready">No checks on this branch.</p>'}
         <p class="gp-ready">${esc(p.ready || '')}${p.mergeable === 'CONFLICTING' ? ' <span class="gp-chip warn">has conflicts</span>' : ''}</p>
-        <div class="gp-acts">${plate ? `<button class="gp-btn go" data-act="yes" data-card="${esc(plate.card)}" data-index="${plate.index}">${icon('check')}Yes, merge</button><button class="gp-btn" data-act="notyet" data-card="${esc(plate.card)}" data-index="${plate.index}">Not yet</button>` : ''}
+        <div class="gp-acts">${plate ? (dis => `<button class="gp-btn go" data-act="yes" data-card="${esc(plate.card)}" data-index="${plate.index}"${dis}>${icon('check')}Yes, merge</button><button class="gp-btn" data-act="notyet" data-card="${esc(plate.card)}" data-index="${plate.index}"${dis}>Not yet</button>`)(answering.has(`${plate.card}:${plate.index}`) ? ' disabled' : '') : ''}
           <button class="gp-btn" data-act="thread">Open thread</button></div>
       </div></div></div>
     </div>`;
@@ -199,7 +202,7 @@ export function graphHTML(model, { sel = null, detail = '', project = '' } = {})
   const L = layoutGraph(rows, lanes);
   const row = (c, i) => `<div class="gp-crow${sel === c.sha ? ' sel' : ''}" data-act="commit" data-sha="${esc(c.sha)}" role="button" tabindex="0" style="--gw:${L.gw}px">
       <span class="gp-subj${c.merge ? ' merge' : ''}">${c.tips.map(t => `<span class="gp-bchip" style="--c:${lanes[c.lane]?.color}">${esc(t)}</span>`).join('')}<span class="gp-s">${esc(c.subject)}</span></span>
-      <span class="gp-who">${ciIcon(c.ci)}<span class="gp-author" style="--c:${lanes[c.lane]?.owner ? lanes[c.lane].color : 'var(--muted)'}"><i></i>${esc(c.author)}</span></span>
+      <span class="gp-who">${ciIcon(c.ci)}<span class="gp-author${c.author === 'You' ? ' you' : ''}" style="--c:${lanes[c.lane]?.owner ? lanes[c.lane].color : 'var(--muted)'}"><i></i>${esc(c.author)}</span></span>
       <span class="gp-time">${esc(timeShort(c.at))}</span></div>`;
   const seg = (from, to) => `<div class="gp-seg" style="--gw:${L.gw}px;height:${(to - from) * ROW}px">${artSVG(L, from, to)}${rows.slice(from, to).map((c, k) => row(c, from + k)).join('')}</div>`;
   const si = sel ? rows.findIndex(c => c.sha === sel) : -1;
@@ -226,7 +229,7 @@ export function worktreesHTML(rows) {
 export function activityHTML(state, { shown = 7, now = Date.now() } = {}) {
   const feed = state?.feed || [];
   if (!feed.length) return '<p class="gp-none">Nothing yet. The first check only notes what is already there.</p>';
-  const lines = feed.slice(0, shown).map(e => activityLine(e, { you: state.you, owners: state.owners || {}, now }));
+  const lines = feed.slice(0, shown).map(e => activityLine(e, { you: state.you, gitUser: state.gitUser, owners: state.owners || {}, now }));
   return lines.map(a => `<div class="gp-ev"><span class="gp-evi" style="color:${a.cls ? '' : 'var(--muted)'}">${icon(a.icon, a.cls)}</span>
     <span class="gp-tx"><span class="${a.you ? 'gp-you' : ''}">${esc(a.who)}</span> ${a.html}${a.wake ? `<small><span class="gp-woke">${icon('wake')}would wake the orchestrator</span></small>` : ''}</span>
     <span class="gp-time">${esc(a.at)}</span></div>`).join('') + (feed.length > shown ? '<div class="gp-more"><button class="gp-btn" data-act="older">Show older</button></div>' : '');
@@ -239,7 +242,7 @@ export class GitPanel {
   // get(path) / post(path, body) -> json. answer(cardId, index, text), openThread(). toast(msg). now(): the clock.
   constructor({ root, project, agents = () => [], cards = () => [], get, post, answer, openThread, toast = () => { }, now = () => Date.now(), timers = { setInterval, clearInterval } }) {
     Object.assign(this, { root, project, agents, cards, get, post, answer, openThread, toast, now, timers });
-    this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.closed = new Set(['wt']); this.actsShown = 7;
+    this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.closed = new Set(['wt']); this.actsShown = 7;
     this.pollTimer = null; this.tickTimer = null; this.busy = false;
     root.addEventListener('click', e => this.click(e));
     root.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-act="commit"]')) { e.preventDefault(); this.click(e); } });
@@ -254,15 +257,16 @@ export class GitPanel {
   }
   async load({ refresh = false } = {}) {
     const name = this.name(); if (!name) return;
-    if (this.loadedFor !== name) { this.data = null; this.sel = null; this.loadedFor = name; this.render(); }
-    try {
-      this.data = refresh ? await this.post(`/api/git/${encodeURIComponent(name)}/refresh`, {}) : await this.get(`/api/git/${encodeURIComponent(name)}`);
-      this.error = null;
-    } catch (e) { this.error = e.message || 'Could not read the git state.'; }
+    if (this.loadedFor !== name) { this.data = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.loadedFor = name; this.render(); }
+    let data = null, error = null;
+    try { data = refresh ? await this.post(`/api/git/${encodeURIComponent(name)}/refresh`, {}) : await this.get(`/api/git/${encodeURIComponent(name)}`); }
+    catch (e) { error = e.message || 'Could not read the git state.'; }
+    if (this.name() !== name) return;   // the project changed while this was in flight: its reply is not for what is shown now
+    if (error) this.error = error; else { this.data = data; this.error = null; }
     this.render();
   }
   rerender() { if (this.data) this.render(); }
-  model() { return buildLanes({ graph: this.data.graph, prs: this.data.prs, worktrees: this.data.worktrees, owners: this.data.owners || {}, agents: this.agents(), runs: this.data.runs }); }
+  model() { return buildLanes({ graph: this.data.graph, prs: this.data.prs, worktrees: this.data.worktrees, owners: this.data.owners || {}, agents: this.agents(), runs: this.data.runs, you: this.data }); }
   q(sel) { return this.root.querySelector(sel); }
   renderMainLine() {
     const el = this.q('#git-mainline'); if (!el || !this.data || this.data.watching === false) return;
@@ -285,7 +289,7 @@ export class GitPanel {
     const sec = (id, label, sum, inner, extra = '') => `<div class="gp-sec${this.closed.has(id) ? ' closed' : ''}" data-sec="${id}"><button class="gp-sec-head" data-act="sec" aria-expanded="${!this.closed.has(id)}"><span class="lbl">${label}</span><span class="sum">${esc(sum)}</span>${icon('chev', 'chev')}</button><div class="gp-sec-body"><div><div class="gp-inner">${extra}${inner}</div></div></div></div>`;
     const html = (note ? `<p class="gp-note">${icon('warn')}<span>${esc(note)}</span></p>` : '')
       + (this.error ? `<p class="gp-note">${icon('warn')}<span>${esc(this.error)}</span></p>` : '')
-      + sec('pr', 'Pull requests', prSummary(d, plates), prsHTML(d, { plates, open: this.openPR, agents: this.agents() }))
+      + sec('pr', 'Pull requests', prSummary(d, plates), prsHTML(d, { plates, open: this.openPR, agents: this.agents(), answering: this.answering }))
       + sec('graph', 'Branches', `${model.lanes.length === 1 ? 'main' : `main + ${model.lanes.length - 1} more`}`, graphHTML(model, { sel: this.sel, detail, project: this.name() }), legendHTML(model.lanes))
       + sec('wt', 'Worktrees', worktreeSummary(wts), worktreesHTML(wts))
       + sec('act', 'GitHub activity', 'every 90 s', activityHTML(d, { shown: this.actsShown, now: this.now() }), `<div class="gp-rule"><span class="gp-woke">${icon('wake')}</span> ${esc(WAKE_RULE)}</div>`);
@@ -299,14 +303,24 @@ export class GitPanel {
     if (act === 'pr') { const n = Number(t.parentElement.dataset.pr); this.openPR.has(n) ? this.openPR.delete(n) : this.openPR.add(n); return this.render(); }
     if (act === 'older') { this.actsShown += 10; return this.render(); }
     if (act === 'thread') return this.openThread?.();
-    if (act === 'yes' || act === 'notyet') { return this.answer?.(t.dataset.card, Number(t.dataset.index), act === 'yes' ? 'Yes' : 'Not yet'); }   // a plain answer through the same Needs you card
+    if (act === 'yes' || act === 'notyet') {   // a plain answer through the same Needs you card; one question gets one answer
+      const card = t.dataset.card, index = Number(t.dataset.index), key = `${card}:${index}`;
+      if (this.answering.has(key)) return;
+      this.answering.add(key); this.render();
+      try { await this.answer?.(card, index, act === 'yes' ? 'Yes' : 'Not yet'); }
+      catch (err) { this.answering.delete(key); this.render(); this.toast(err?.message || 'The answer did not go through.'); }
+      return;
+    }
     if (act === 'commit') {
-      const sha = t.dataset.sha;
+      const sha = t.dataset.sha, name = this.name();
       this.sel = this.sel === sha ? null : sha;
       this.render();
       if (this.sel && !this.files.has(sha)) {
-        try { this.files.set(sha, await this.get(`/api/git/${encodeURIComponent(this.name())}/commit/${sha}`)); }
-        catch (err) { this.files.set(sha, { error: err.message || 'Could not read the files.' }); }
+        let got;
+        try { got = await this.get(`/api/git/${encodeURIComponent(name)}/commit/${sha}`); }
+        catch (err) { got = { error: err.message || 'Could not read the files.' }; }
+        if (this.name() !== name) return;
+        this.files.set(sha, got);
         if (this.sel === sha) this.render();
       }
     }

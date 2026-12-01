@@ -269,6 +269,8 @@ export class GitWatch {
       const [a, b] = (await this.run('git', ['rev-list', '--left-right', '--count', 'HEAD...refs/remotes/origin/main'], this.dir)).trim().split(/\s+/).map(Number);
       Object.assign(main, { ahead: a, behind: b, upToDate: a === 0 && b === 0 });
     });
+    // The repo's own git user: commit authors that carry this name are "You" in the panel (unset is fine, nothing to report).
+    try { st.gitUser = (await this.run('git', ['config', 'user.name'], this.dir)).trim() || null; } catch { st.gitUser = st.gitUser || null; }
     // 3. GitHub: sign-in, open PRs with checks, closed PRs, runs, activity
     let reached = false;
     const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
@@ -418,7 +420,7 @@ export class GitWatch {
     // whose push the hub saw): the page colours lanes and authors with it.
     const summaries = this.log.ofType('summary');
     const prs = this.state.prs.map(p => ({ ...p, ready: prReadiness({ number: p.number, branch: p.branch }, summaries) }));
-    return { ...this.state, prs, you: this.state.gh.login, owners: this.hubMade.owners(), feed, wakes: 'logged', paused: this.isPaused() };
+    return { ...this.state, prs, you: this.state.gh.login, gitUser: this.state.gitUser || null, owners: this.hubMade.owners(), feed, wakes: 'logged', paused: this.isPaused() };
   }
 }
 

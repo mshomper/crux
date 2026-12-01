@@ -1885,7 +1885,7 @@ new HudTip();
 gitPanel = new GitPanel({
   root: $('#git'), project: proj, agents: () => proj()?.agents || [], cards: () => (proj() ? openQuestions(proj()) : []),
   get: path => api(path), post: (path, body) => api(path, body),
-  answer: (card, index, text) => act(() => api('/api/answer', { project: proj().name, question: card, answers: [{ index, text }] })),
+  answer: (card, index, text) => act(() => api('/api/answer', { project: proj().name, question: card, answers: [{ index, text, own: true }] })),   // your own tap, so a yes can pre-approve the merge (decision 64)
   openThread: () => selectThread('orchestrator'), toast: m => toast(m)
 });
 $('#git-refresh').addEventListener('click', () => gitPanel.refresh());

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
-import { ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
+import { authorName, ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
 import { diffPage } from '../lib/git-diff-page.mjs';
 import { Hub } from '../lib/hub.mjs';
 import { Memory } from '../lib/memory.mjs';
@@ -219,8 +219,9 @@ test('Yes on the red plate answers the same Needs you card with a plain "Yes"; N
   await gp.load();
   assert.match(p.els['git-body'].innerHTML, /your call/);
   await p.click('yes', { card: 'c1', index: '1' });
-  await p.click('notyet', { card: 'c1', index: '1' });
-  assert.deepEqual(calls.answer, [['c1', 1, 'Yes'], ['c1', 1, 'Not yet']]);
+  assert.deepEqual(calls.answer, [['c1', 1, 'Yes']]);
+  const no = panel(); await no.gp.load(); await no.p.click('notyet', { card: 'c1', index: '1' });
+  assert.deepEqual(no.calls.answer, [['c1', 1, 'Not yet']]);
   await gp.refresh();
   assert.deepEqual(calls.post, [['/api/git/proj/refresh', {}]]);
   await p.click('thread'); assert.equal(calls.thread, 1);
@@ -241,6 +242,40 @@ test('a click on a commit opens it, reads its files once, and a second click clo
   await p.click('sec', {}, { sec: 'wt' }); assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-sec closed" data-sec="wt"/);
   await p.click('pr', {}, { pr: '74' }); assert.match(p.els['git-body'].innerHTML, /gp-pr (you )?open" data-pr="74"/);
   await p.click('older'); assert.equal(gp.actsShown, 17);
+});
+
+test('one tap, one answer: both plate buttons are disabled once one is tapped, and a failed answer frees them', async () => {
+  const { gp, p, calls } = panel();
+  await gp.load();
+  const first = p.click('yes', { card: 'c1', index: '1' });
+  await p.click('notyet', { card: 'c1', index: '1' }); await p.click('yes', { card: 'c1', index: '1' });
+  await first;
+  assert.deepEqual(calls.answer, [['c1', 1, 'Yes']]);
+  assert.match(p.els['git-body'].innerHTML, /data-act="yes"[^>]*disabled/); assert.match(p.els['git-body'].innerHTML, /data-act="notyet"[^>]*disabled/);
+  // a refused answer: the buttons come back and the reason is shown
+  const msgs = [], q = panel(); q.gp.toast = m => msgs.push(m); q.gp.answer = async () => { throw new Error('no such card'); };
+  await q.gp.load(); await q.p.click('yes', { card: 'c1', index: '1' });
+  assert.deepEqual(msgs, ['no such card']); assert.doesNotMatch(q.p.els['git-body'].innerHTML, /disabled/);
+});
+
+test('a reply that comes back after the project changed is dropped', async () => {
+  let name = 'proj', release; const gate = new Promise(r => { release = r; });
+  const p = page(), calls = [];
+  const gp = new GitPanel({ root: p.root, project: () => ({ name }), get: async path => { calls.push(path); if (/proj$/.test(path)) { await gate; return STATE; } return { ...STATE, project: 'other', prs: [] }; }, post: async () => ({}), now: () => NOW });
+  const slow = gp.load(); name = 'other'; await gp.load();
+  release(); await slow;
+  assert.equal(gp.data.project, 'other', 'the slow reply for the first project did not overwrite');
+  assert.match(p.els['git-project'].textContent, /other/);
+});
+
+test('one name for you: the GitHub login or the repo\'s git user reads as You in pull requests, commits and activity', () => {
+  const S = { ...STATE, gitUser: 'Matt S' };
+  assert.equal(authorName('MATT-GH', S), 'You'); assert.equal(authorName('matt s', S), 'You'); assert.equal(authorName('elevation', S), 'elevation'); assert.equal(authorName('', S), '');
+  const m = buildLanes({ graph: [commit(1, [], 'x', ['origin/main'], 'Matt S'), commit(2, [1], 'y', [], 'matt-gh'), commit(3, [2], 'z', [], 'someone')], you: S });
+  assert.deepEqual(m.rows.map(r => r.author), ['You', 'You', 'someone']);
+  assert.match(graphHTML(m), /gp-author you"[^>]*><i><\/i>You</);
+  assert.match(prsHTML({ ...S, prs: [{ ...S.prs[0], branch: 'nobody', author: 'Matt S' }], owners: {} }), /gp-author you"[^>]*><i><\/i>You</);
+  assert.equal(activityLine({ kind: 'push', ref: 'main', actor: 'Matt S' }, { gitUser: 'Matt S', now: NOW }).who, 'You');
 });
 
 // ---------- the server's side ----------
@@ -296,7 +331,8 @@ test('the page wires the panel: refresh button, stylesheet, symbols, and the rou
   for (const s of ['branch', 'merge', 'push', 'refresh', 'wake', 'run', 'dot']) assert.match(html, new RegExp(`<symbol id="i-${s}"`), s);
   const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   assert.match(app, /gitPanel\?\.opened\(panel === 'git'\)/);
-  assert.match(app, /api\('\/api\/answer', \{ project: proj\(\)\.name, question: card, answers: \[\{ index, text \}\] \}\)/, 'the plate answers through the same route as the card');
+  assert.match(app, /api\('\/api\/answer', \{ project: proj\(\)\.name, question: card, answers: \[\{ index, text, own: true \}\] \}\)/, 'the plate answers through the same route as the card, marked as your own tap');
+  assert.match(readFileSync(new URL('../public/git.css', import.meta.url), 'utf8'), /@media \(pointer:coarse\)\{\.gp-crow::before\{[^}]*top:-6px;bottom:-6px/, 'commit rows reach 44 px on a phone');
   const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(server, /'GET \/api\/git\/commit'/); assert.match(server, /git-diff/); assert.match(server, /\.\.\.AGENT_CONTENT/);
 });
