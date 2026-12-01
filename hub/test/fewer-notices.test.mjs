@@ -3,7 +3,7 @@
 // and quieter digests. Agents are stubbed: nothing starts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
 import { isRepeat, decisionCovers, openQuestions, repeatsIn } from '../public/questions.js';
@@ -266,6 +266,21 @@ test('your own yes on that card lets exactly that merge through, once, by the as
     hub.requestApproval(a, orch, 'Bash', { command });
     assert.equal(a.log.ofType('approval').at(-1)?.input.command, command, command);
   }
+});
+
+test('the Git panel\'s Yes sends the body the card sends (own: true), and the hub logs a merge pass; without own there is none', () => {
+  const { hub, a } = hubWith();
+  hub.gitOrigin = origins;
+  const orch = hub.ensureOrchestrator(a);
+  const s = askMerge(hub, a, orch, 'PR #81 is green. Merge #81?');
+  // exactly what app.js posts from the plate: answers: [{ index, text: 'Yes', own: true }]
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(app, /answers: \[\{ index, text, own: true \}\]/);
+  hub.answerQuestions(a, s.id, [{ index: 0, text: 'Yes', own: true }]);
+  assert.deepEqual(a.log.ofType('merge_pass').map(e => [e.number, e.by]), [[81, 'you']]);
+  const s2 = askMerge(hub, a, orch, 'PR #82 is green. Merge #82?');
+  hub.answerQuestions(a, s2.id, [{ index: 0, text: 'Yes' }]);
+  assert.equal(a.log.ofType('merge_pass').length, 1, 'an answer not marked as your own makes no pass');
 });
 
 test('the folder: main folder or the asker\'s own worktree, with the project\'s own remote; never elsewhere', () => {

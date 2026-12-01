@@ -319,6 +319,9 @@ export class Hub {
     const p = this.project(String(name || ''));
     return p.gitWatch ? p.gitWatch.view() : { project: p.name, watching: false, feed: [], errors: [], note: this.watchesGit ? 'This project is not a git repository.' : 'The git watch is off on a test hub.' };
   }
+  // The files one commit changed, and its patch (the panel's click on a commit, and Show diff).
+  gitCommit(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.commitFiles(sha); }
+  gitDiff(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.diffText(sha); }
   async gitRefresh(name) {
     const p = this.project(String(name || ''));
     return p.gitWatch ? p.gitWatch.refresh() : this.gitView(name);

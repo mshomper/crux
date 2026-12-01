@@ -37,6 +37,10 @@ function fake(dir, over = {}) {
     if (/^git rev-parse HEAD$/.test(k)) return `${SHA(1)}\n`;
     if (/^git rev-parse refs\/remotes\/origin\/main/.test(k)) return `${SHA(1)}\n`;
     if (/^git rev-list --left-right/.test(k)) return `0\t${world.behind}\n`;
+    if (/^git rev-parse --verify/.test(k)) return `${SHA(2)}\n`;
+    if (/^git rev-list --count/.test(k)) return `${world.unpushed ?? 0}\n`;
+    if (/^git show --numstat/.test(k)) return world.numstat ?? '';
+    if (/^git show --stat/.test(k)) return world.patch ?? 'commit x\n';
     if (/^git rev-parse --abbrev-ref HEAD/.test(k)) return `${world.head || 'feat/x'}\n`;
     if (/^git rev-parse refs\/heads\//.test(k)) return `${world.pushed || SHA(9)}\n`;
     if (/^git for-each-ref/.test(k)) return 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\n';

@@ -13,6 +13,7 @@ import { checkRequest, checkAttachmentRead, extraHosts } from './lib/access.mjs'
 import { decodeDataUrl, servedHeaders, MAX_UPLOAD } from './lib/attachments.mjs';
 import { Push } from './lib/push.mjs';
 import { damage, damageNote } from './lib/safe-json.mjs';
+import { diffPage } from './lib/git-diff-page.mjs';
 import { MODELS, EFFORTS } from './lib/agent-types.mjs';
 import { HubSettings, projectKey } from './lib/settings.mjs';
 import { launchSpec, saveLaunch, startDetached, logFile, testHubWithoutAgents, testHubFolderError, testPairError, pageBuild, inTemp, dataDir, isolateNonLiveData } from './lib/relaunch.mjs';
@@ -293,6 +294,7 @@ const routes = {
   // any change). The feed comes from here, not from the page's event stream.
   'GET /api/git': ({ project }) => hub.gitView(project),
   'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
+  'GET /api/git/commit': ({ project, sha }) => hub.gitCommit(project, sha),   // the files one commit changed (a click on a commit in the panel)
   'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),
   // Decision 50: one decision's brief, for the card's pop-up (read only, like the state).
   'GET /api/older': ({ project, thread, before, ts }) => hub.older(project, thread, before, ts),
@@ -655,8 +657,8 @@ async function handle(req, res) {
     }
     // The git panel's own paths (GET /api/git/<project>, POST /api/git/<project>/refresh) name the project in the path.
         // (The bare POST /api/git/refresh also works, with the project in the body.)
-    const gitPath = /^\/api\/git\/(?!refresh$)([^/]+)(\/refresh)?$/.exec(url.pathname);
-    const key = `${req.method} ${gitPath ? (gitPath[2] ? '/api/git/refresh' : '/api/git') : url.pathname}`;
+    const gitPath = /^\/api\/git\/(?!refresh$|commit$)([^/]+)(\/refresh|\/commit\/([0-9a-f]{7,40}))?$/.exec(url.pathname);
+    const key = `${req.method} ${gitPath ? (gitPath[3] ? '/api/git/commit' : gitPath[2] ? '/api/git/refresh' : '/api/git') : url.pathname}`;
     const route = routes[key];
     if (route) {
       // Decision 47: every change needs a paired device's cookie (checked before the body is read), except the three
@@ -667,7 +669,7 @@ async function handle(req, res) {
         if (!ctx.device) return send(res, 401, { error: NOT_PAIRED, pair: true });
       }
       const input = req.method === 'POST' ? await body(req, BODY_LIMIT[url.pathname], TOO_BIG[url.pathname]) : Object.fromEntries(url.searchParams);
-      if (gitPath) { try { input.project = decodeURIComponent(gitPath[1]); } catch { input.project = ''; } }
+      if (gitPath) { try { input.project = decodeURIComponent(gitPath[1]); } catch { input.project = ''; } if (gitPath[3]) input.sha = gitPath[3]; }
       // Big changes ask for Face ID or Windows Hello, from the phone and from this PC alike (Matt, 2026-11-12). Not with
       // the guard off; and showing a code to pair the phone needs none on the PC. A PC with no passkey yet sets one up
       // with that same prompt (no code); where Windows Hello is not available it goes ahead, with a push.
@@ -700,6 +702,14 @@ async function handle(req, res) {
     }
 
     // Crux decision pages for each project: /p/<project>/<file>
+    // "Show diff" in the git panel: one commit's patch as a plain page, escaped, in the same sandbox as the agents' pages (no scripts, no origin).
+    const gd = /^\/git-diff\/([^/]+)\/([0-9a-f]{7,40})$/.exec(url.pathname);
+    if (gd) {
+      let page;
+      try { page = diffPage(gd[2], await hub.gitDiff(decodeURIComponent(gd[1]), gd[2])); } catch (e) { return send(res, 404, { error: String(e.message || e).slice(0, 200) }); }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', ...AGENT_CONTENT });
+      return res.end(page);
+    }
     const m = /^\/p\/([^/]+)\/([\w.-]+\.html)$/.exec(url.pathname);
     if (m) return serveFile(res, hub.project(decodeURIComponent(m[1])).board.pageFile(m[2]), AGENT_CONTENT);   // unmerged picks first (decision 35)
     // Their pictures (decision 43): /p/<project>/images/<file>, the cards' galleries and the pages' relative links.

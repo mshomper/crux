@@ -17,6 +17,7 @@
 //    branch or check name only when it is plain characters.
 import { join } from 'node:path';
 import { jsonFile } from './safe-json.mjs';
+import { prReadiness } from './handoff-facts.mjs';
 
 export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
 const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
@@ -126,6 +127,8 @@ export class HubMade {
     const m = plainSha(mergeCommit);
     return this.list.find(r => r.kind === kind && r.pr === number && (!r.mergeCommit || !m || r.mergeCommit === m || r.mergeCommit.startsWith(m) || m.startsWith(r.mergeCommit))) || null;
   }
+  // branch -> the agent that pushed it last (what the hub saw), for lane and author colours.
+  owners() { const o = {}; for (const r of this.list) if (r.kind === 'push' && r.ref && r.agent) o[branchOf(r.ref)] = r.agent; return o; }
   branches() { return new Set(this.list.filter(r => r.kind === 'push' && r.ref && !isMainRef(r.ref) && branchOf(r.ref) !== 'docs/decisions').map(r => branchOf(r.ref))); }
 }
 
@@ -249,7 +252,14 @@ export class GitWatch {
     const worktrees = [];
     for (const w of trees.slice(0, 20)) {
       const dirty = await tryStep(`status ${w.branch || 'detached'}`, async () => (await this.run('git', ['status', '--porcelain'], w.path)).split(/\r?\n/).filter(Boolean).length, null);
-      worktrees.push({ path: w.path, branch: w.branch || (w.detached ? '(detached)' : '(none)'), dirty, main: samePath(w.path, this.dir), mine: /[\\/]\.claude[\\/]worktrees[\\/]/i.test(w.path) && !/[\\/]decisions$/i.test(w.path) });
+      const isMain = samePath(w.path, this.dir);
+      // Commits that exist only in this worktree's branch: against its own branch on GitHub, else against origin/main.
+      const unpushed = isMain || !w.branch ? null : await tryStep(`unpushed ${w.branch}`, async () => {
+        let base = 'refs/remotes/origin/main';
+        try { await this.run('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${w.branch}`], this.dir); base = `refs/remotes/origin/${w.branch}`; } catch { }
+        return Number((await this.run('git', ['rev-list', '--count', `${base}..refs/heads/${w.branch}`], this.dir)).trim()) || 0;
+      }, null);
+      worktrees.push({ path: w.path, branch: w.branch || (w.detached ? '(detached)' : '(none)'), dirty, unpushed, main: isMain, mine: /[\\/]\.claude[\\/]worktrees[\\/]/i.test(w.path) && !/[\\/]decisions$/i.test(w.path) });
     }
     const mainTree = worktrees.find(w => w.main) || null;
     const main = { branch: mainTree?.branch || '(unknown)', dirty: mainTree?.dirty ?? null, head: null, remote: null, ahead: null, behind: null, upToDate: null };
@@ -259,6 +269,8 @@ export class GitWatch {
       const [a, b] = (await this.run('git', ['rev-list', '--left-right', '--count', 'HEAD...refs/remotes/origin/main'], this.dir)).trim().split(/\s+/).map(Number);
       Object.assign(main, { ahead: a, behind: b, upToDate: a === 0 && b === 0 });
     });
+    // The repo's own git user: commit authors that carry this name are "You" in the panel (unset is fine, nothing to report).
+    try { st.gitUser = (await this.run('git', ['config', 'user.name'], this.dir)).trim() || null; } catch { st.gitUser = st.gitUser || null; }
     // 3. GitHub: sign-in, open PRs with checks, closed PRs, runs, activity
     let reached = false;
     const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
@@ -384,9 +396,31 @@ export class GitWatch {
   }
 
   // What GET /api/git/<project> returns: the state and the feed (newest first), rebuilt from the log.
+  // The files one commit changed, with lines added and removed: { sha, files: [{ path, add, del }] } (binary files count 0). Cached.
+  async commitFiles(sha) {
+    const s = plainSha(sha); if (!s) throw new Error('That is not a commit.');
+    const hit = this.fileCache?.get(s); if (hit) return hit;
+    const out = await this.run('git', ['show', '--numstat', '--format=', '--no-color', s], this.dir);
+    const files = String(out).split(/\r?\n/).filter(Boolean).slice(0, 300).map(l => { const [a, d, ...p] = l.split('\t'); return { path: p.join('\t'), add: Number(a) || 0, del: Number(d) || 0 }; }).filter(f => f.path);
+    const res = { sha: s, files };
+    (this.fileCache ||= new Map()).set(s, res);
+    if (this.fileCache.size > 60) this.fileCache.delete(this.fileCache.keys().next().value);
+    return res;
+  }
+  // The patch of one commit as plain text, for the sandboxed "Show diff" page (cut at 400 KB).
+  async diffText(sha) {
+    const s = plainSha(sha); if (!s) throw new Error('That is not a commit.');
+    const out = String(await this.run('git', ['show', '--stat', '--patch', '--format=fuller', '--no-color', s], this.dir));
+    return out.length > 400000 ? `${out.slice(0, 400000)}\n\n... cut here: the rest of this diff is longer than 400 KB ...` : out;
+  }
+
   view() {
     const feed = this.log.ofType('git_event').slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }));
-    return { ...this.state, you: this.state.gh.login, feed, wakes: 'logged', paused: this.isPaused() };
+    // Merge-readiness per open PR, from the newest worker summary that names it (handoff-facts), and who owns each branch (the agent
+    // whose push the hub saw): the page colours lanes and authors with it.
+    const summaries = this.log.ofType('summary');
+    const prs = this.state.prs.map(p => ({ ...p, ready: prReadiness({ number: p.number, branch: p.branch }, summaries) }));
+    return { ...this.state, prs, you: this.state.gh.login, gitUser: this.state.gitUser || null, owners: this.hubMade.owners(), feed, wakes: 'logged', paused: this.isPaused() };
   }
 }
 

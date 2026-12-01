@@ -7,6 +7,7 @@ import { initPhone } from './phone.js';
 import { HudTip } from './tip.js';
 import { togglePanel, normalizePanel } from './side-panel.js';
 import { mergeQuestionCount } from './merge-question.js';
+import { GitPanel } from './git.js';
 import { EFFORTS, hueOf, family, modelOf, modelLabel, pips, describe } from './models.js';
 import { robot } from './robots.js';
 import { hudBoot, openPanel, closePanel } from './hud.js';
@@ -80,6 +81,7 @@ const S = {
 };
 
 const proj = () => S.projects.find(p => p.name === S.current) || S.projects[0];
+let gitPanel = null;   // the Git panel (git.js), made once the page is ready (below, with setPanel)
 // Phone width, and whether there is a mouse (no keyboard popping up when a thread opens, no focus jumps).
 const phoneMq = matchMedia('(max-width: 720px)');
 const fineMq = matchMedia('(pointer: fine)');
@@ -1320,6 +1322,7 @@ function render() {
   $('#open-board').classList.toggle('on', panel === 'board');
   $('#open-git').classList.toggle('on', panel === 'git');
   renderGitButton();
+  if (panel === 'git' && gitPanel) { if (gitPanel.loadedFor !== proj()?.name) gitPanel.load(); else gitPanel.rerender(); }   // the red plates and agent colours follow the page's state
   $('#board-filter').placeholder = filterHint({ narrow: phoneMq.matches });
   renderProjects(); cols.render(); renderThreads(); renderBoard(); renderModelMenu();
   updateMap();
@@ -1862,6 +1865,7 @@ function setPanel(which, { focus = true } = {}) {
   $('#board').hidden = panel !== 'board';
   $('#git').hidden = panel !== 'git';
   render();
+  if (was === 'git' || panel === 'git') gitPanel?.opened(panel === 'git');   // loads on open, polls while open, stops on close
   if (!focus) return;
   if (panel === 'board' && !matchMedia('(pointer: coarse)').matches) $('#board-filter').focus({ preventScroll: true });
   if (!panel && was) $(was === 'git' ? '#open-git' : '#open-board').focus({ preventScroll: true });
@@ -1877,6 +1881,14 @@ function renderGitButton() {
   $('#open-git').dataset.tip = tip; $('#open-git').setAttribute('aria-label', tip);
 }
 new HudTip();
+// The Git panel (plan Phase D). A red "your call" plate answers the same Needs you card a thread's Yes does, through /api/answer.
+gitPanel = new GitPanel({
+  root: $('#git'), project: proj, agents: () => proj()?.agents || [], cards: () => (proj() ? openQuestions(proj()) : []),
+  get: path => api(path), post: (path, body) => api(path, body),
+  answer: (card, index, text) => act(() => api('/api/answer', { project: proj().name, question: card, answers: [{ index, text, own: true }] })),   // your own tap, so a yes can pre-approve the merge (decision 64)
+  openThread: () => selectThread('orchestrator'), toast: m => toast(m)
+});
+$('#git-refresh').addEventListener('click', () => gitPanel.refresh());
 $('#open-board').addEventListener('click', () => setPanel(togglePanel(curPanel(), 'board')));
 $('#open-git').addEventListener('click', () => setPanel(togglePanel(curPanel(), 'git')));
 $('#close-board').addEventListener('click', () => setPanel(null));
