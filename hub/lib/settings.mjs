@@ -8,8 +8,8 @@
 // The last three are the hub defaults; each project may set its own (decision 44 B), empty meaning "use the hub default".
 //   workerHandoffFloorPct: the orchestrator may hand a worker on from this percent of its context (decision 46 A).
 //     Hub-wide only: a project whose own mark is at or below it gets the automatic handoff only.
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { jsonFile } from './safe-json.mjs';
 import { homedir } from 'node:os';
 import { PRESETS, looksSecret } from './providers.mjs';
 import { ollamaAddress } from '../public/ollama-address.js';
@@ -48,9 +48,28 @@ const OUTSIDE_PRESETS = ['openai', 'google', 'openrouter', 'ollama'];
 export class HubSettings {
   constructor({ dir = process.env.CRUX_HUB_DATA || join(homedir(), '.crux-hub'), initial = {}, file } = {}) {
     this.file = file === undefined ? join(dir, 'settings.json') : file;   // file: null keeps settings in memory only
-    let saved = {};
-    if (this.file && existsSync(this.file)) { try { saved = JSON.parse(readFileSync(this.file, 'utf8')); } catch { } }
-    this.values = { ...SETTING_DEFAULTS, ...pick(initial), ...pick(saved) };
+    // The settings guard (plan Phase A): a settings.json that will not parse is kept as it is, with one copy beside it, and is never
+    // written over; the hub runs on its defaults until it reads again (see lib/safe-json.mjs).
+    this.json = this.file ? jsonFile(this.file, { kind: 'object', label: 'Hub settings' }) : null;
+    this.initial = initial;
+    const saved = this.json?.load() || {};
+    this.loadedDamaged = !!this.json?.damaged;   // started on defaults because the file would not read
+    this.adopt(saved);
+    // Decision 64 A: a timeout under 5 minutes saved before it is raised once (see TIMEOUT_RAISED).
+    // timeoutRaisedFrom: the old value, so the hub can say so once in each orchestrator thread (hub.mjs). A failed
+    // write never stops the hub from starting: the raise then simply holds for this run.
+    const savedTimeout = pick(saved).permissionTimeoutSec;
+    this.timeoutRaisedFrom = null;
+    if (this.file && saved.timeoutRaised !== TIMEOUT_RAISED && savedTimeout != null && savedTimeout < SETTING_DEFAULTS.permissionTimeoutSec) {
+      this.values.permissionTimeoutSec = SETTING_DEFAULTS.permissionTimeoutSec;
+      this.timeoutRaisedFrom = savedTimeout;
+      try { this.save({ permissionTimeoutSec: this.values.permissionTimeoutSec, timeoutRaised: TIMEOUT_RAISED }); }
+      catch (e) { console.warn(`Hub settings: could not save the raised permission wait (${e.message}); it holds for this run.`); }
+    }
+  }
+  // Everything held in memory, made from what the file says (and the starting values under it).
+  adopt(saved) {
+    this.values = { ...SETTING_DEFAULTS, ...pick(this.initial), ...pick(saved) };
     // An Ollama address saved on a route before it had a setting of its own becomes the hub's one address (never over a saved one,
     // not even an empty one: that was chosen).
     if (this.values.outsideOllamaAddress === undefined) {
@@ -65,21 +84,18 @@ export class HubSettings {
     // Plan v3 A10: Matt's trusted sites and approved packages (lib/permission-lists.mjs). Here, never in a repo file;
     // null until the first start seeds it.
     this.lists = saved.lists && typeof saved.lists === 'object' ? saved.lists : null;
-    // Decision 64 A: a timeout under 5 minutes saved before it is raised once (see TIMEOUT_RAISED).
-    // timeoutRaisedFrom: the old value, so the hub can say so once in each orchestrator thread (hub.mjs). A failed
-    // write never stops the hub from starting: the raise then simply holds for this run.
-    const savedTimeout = pick(saved).permissionTimeoutSec;
-    this.timeoutRaisedFrom = null;
-    if (this.file && saved.timeoutRaised !== TIMEOUT_RAISED && savedTimeout != null && savedTimeout < SETTING_DEFAULTS.permissionTimeoutSec) {
-      this.values.permissionTimeoutSec = SETTING_DEFAULTS.permissionTimeoutSec;
-      this.timeoutRaisedFrom = savedTimeout;
-      try { this.save({ permissionTimeoutSec: this.values.permissionTimeoutSec, timeoutRaised: TIMEOUT_RAISED }); }
-      catch (e) { console.warn(`Hub settings: could not save the raised permission wait (${e.message}); it holds for this run.`); }
-    }
+  }
+  // Before any change: read the file again. Still damaged: refuse (nothing in memory changes either). Repaired by hand after a start on
+  // defaults: take what the repaired file holds first, so a save never writes the defaults over it.
+  refresh() {
+    if (!this.json) return;
+    this.json.assertWritable();
+    if (this.loadedDamaged) { this.loadedDamaged = false; this.adopt(this.json.load() || {}); }
   }
   get(k) { return this.values[k]; }
   all() { return { ...this.values }; }
   set(changes) {
+    this.refresh();
     const c = pick(changes);
     Object.assign(this.values, c);
     this.save(c);
@@ -98,6 +114,7 @@ export class HubSettings {
   // changes: { permissionMode, connectors, idleHandoffMin, idleFloorPct, retireAt }. A number given as null or ''
   // clears the project's own value (back to the hub default); a value out of range is ignored.
   setProject(dir, changes = {}) {
+    this.refresh();
     const k = projectKey(dir);
     const cur = { ...(this.projects[k] || {}) };
     let changed = false;
@@ -130,13 +147,17 @@ export class HubSettings {
     this.save({ projects: this.projects });
     return this.projects[k];
   }
-  setLists(lists) { this.lists = lists; this.save({ lists }); }
+  setLists(lists) { this.refresh(); this.lists = lists; this.save({ lists }); }
   // Every file this version writes carries timeoutRaised, so only a timeout saved before decision 64 A is raised.
+  // The file is read first and a damaged one is refused (DamagedFileError), never written over; the write is a temp file and a rename.
   save(c) {
     if (!this.file) return;
-    mkdirSync(join(this.file, '..'), { recursive: true });
-    let saved = {};
-    try { saved = JSON.parse(readFileSync(this.file, 'utf8')); } catch { }
+    this.json.update(cur => {
+      const saved = { ...(cur || {}) };
+      return this.merged(saved, c);
+    });
+  }
+  merged(saved, c) {
     if ('outsideRoutes' in c) {
       // The older single setting is replaced by the routes, not kept beside them. Its plan terms were read from it at load, so
       // they are written now with the routes (this.values already holds them): dropping it must not lose "paid".
@@ -145,7 +166,7 @@ export class HubSettings {
       // Likewise an Ollama address that was read from an old route: the routes saved now carry none, so it is written on its own.
       if (!('outsideOllamaAddress' in c) && this.values.outsideOllamaAddress !== undefined) saved.outsideOllamaAddress = this.values.outsideOllamaAddress;
     }
-    writeFileSync(this.file, JSON.stringify({ ...saved, ...c, timeoutRaised: TIMEOUT_RAISED }, null, 2));
+    return { ...saved, ...c, timeoutRaised: TIMEOUT_RAISED };
   }
 }
 

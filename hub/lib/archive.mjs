@@ -49,7 +49,7 @@ export function readJsonl(file) {
 const jsonl = list => list.map(e => JSON.stringify(e)).join('\n') + (list.length ? '\n' : '');
 
 // A rename that is tried again a few times when Windows says the file is busy (a virus scanner, an indexer, a reader).
-function renameRetry(from, to) {
+export function renameRetry(from, to) {
   for (let i = 0; ; i++) {
     try { return renameSync(from, to); } catch (e) {
       if (i >= 6 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;

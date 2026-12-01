@@ -123,8 +123,17 @@ async function api(path, body) {
 }
 $('#pair-btn').addEventListener('click', () => guardUI.openPair());
 
+// The settings guard's banner: each data file the hub kept as it is because it would not read, and the copy it made.
+function renderDamaged() {
+  const el = $('#damaged-banner'); if (!el) return;
+  const d = S.damaged || [];
+  el.hidden = !d.length;
+  el.innerHTML = d.map(f => `<div class="damaged-row"><svg class="icon" aria-hidden="true"><use href="#i-warn"/></svg><span><b>${esc(f.name)}</b> will not read, so the hub changes nothing in it.${f.copy ? ` A copy was kept as <b>${esc(f.copy)}</b>.` : ''} Repair it by hand, or delete it to start fresh; saving resumes by itself.</span></div>`).join('');
+}
+
 async function load() {
-  const { projects, conductor, retireAt, models, settings, boot, version, build, usage, account, profile, bootAt, setup, voice, stream, outsideInfo } = await api('/api/state');
+  const { projects, conductor, retireAt, models, settings, boot, version, build, usage, account, profile, bootAt, setup, voice, stream, outsideInfo, damaged } = await api('/api/state');
+  S.damaged = damaged || []; renderDamaged();   // settings guard: files the hub could not read
   S.profile = profile || null;   // decision 79 A: whether a profile exists, and whether to show the first-run prompt
   S.account = account || null;   // which account the agents run on (decision 78 A); never more of a key than its last four characters
   S.voice = voice || null;   // decision 61 A: the voice switch and helper; canSetup is true on the hub's own PC
@@ -232,6 +241,8 @@ function connect() {
     // Plan numbers belong to the hub, not a project: the live copy (no project) and the logged one both land here.
     if (ev.type === 'plan_usage') { if (!ev.logged) usageUI.setPlan(ev); return; }
     // Voice (decision 61 A): the helper's state and setup progress, hub-wide. Whether this device may set up stays.
+    // Settings guard: a data file that will not read (or has been repaired): the banner follows.
+    if (ev.type === 'damaged') { S.damaged = (ev.files || []).map(({ name, copy, reason }) => ({ name, copy, reason })); renderDamaged(); return; }
     if (ev.type === 'voice') { S.voice = { ...ev.voice, canSetup: !!S.voice?.canSetup }; if (!S.voice.on) voicePlayer.stop(); renderVoice(); return; }
     // The answer to what this page said, read aloud; never while this page's mic is open (WebKit bug 326286).
     // Not an answer that was given a while ago and only arrives now, from a resume after the link was lost.

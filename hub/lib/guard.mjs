@@ -21,8 +21,9 @@
 // or lifts the browser's cookie. It stops slips and prompt injections, and makes a real attempt several deliberate
 // steps, each of which pushes an alert to the phone.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { jsonFile } from './safe-json.mjs';
 import { homedir } from 'node:os';
 import { hostName, hostPort, isLocalHost } from './access.mjs';
 import { b64u, unb64u, sha256, verifyRegistration, verifyAssertion, challengeOf, parseAuthData, signatureOk } from './webauthn.mjs';
@@ -147,22 +148,33 @@ export class Guard {
   get cookieName() { return `crux_device_${this.port}`; }
 
   // ---------- storage ----------
+  // The settings guard (plan Phase A): a devices.json that will not parse is kept as it is with one copy beside it, never written
+  // over, and counts as no device paired (fails closed) until it reads again. Pairing then asks for a repair first, so a new
+  // passkey never replaces the list a repair would have brought back.
   load() {
-    let d = {};
-    if (this.file && existsSync(this.file)) {
-      try { d = JSON.parse(readFileSync(this.file, 'utf8')); }
-      catch (e) { this.print(`Could not read ${this.file} (${e.message}). No device counts as paired until one pairs again.`); }
-    }
+    this.json = this.file ? jsonFile(this.file, { kind: 'object', label: 'Paired devices', lastGoodCopy: false }) : null;   // fails closed: no stand-in copy
+    const d = this.json?.load() || {};
+    if (this.json?.damaged) this.print(`Could not read ${this.file} (${this.json.reason}). No device counts as paired until it is repaired by hand; a copy was kept${this.json.copy ? ` as ${this.json.copy}` : ''}.`);
+    this.loadedDamaged = !!this.json?.damaged;
     this.devices = Array.isArray(d.devices) ? d.devices.filter(okDevice) : [];
     this.raises = d.raises && typeof d.raises === 'object' && !Array.isArray(d.raises) ? d.raises : {};
   }
   save() {
     if (!this.file) return;
-    mkdirSync(this.dir, { recursive: true });
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ version: 1, devices: this.devices.filter(d => !d.test), raises: this.raises }, null, 1), { mode: 0o600 });
-    renameSync(tmp, this.file);
+    this.json.update(cur => {
+      // Started on an empty list because the file would not read, and repaired by hand since: what the repaired file holds comes back,
+      // with whatever was added in this run on top.
+      if (this.loadedDamaged) {
+        this.loadedDamaged = false;
+        const mine = this.devices, theirs = Array.isArray(cur?.devices) ? cur.devices.filter(okDevice) : [];
+        this.devices = [...theirs, ...mine.filter(d => !theirs.some(t => t.id === d.id))];
+        this.raises = { ...(cur?.raises && typeof cur.raises === 'object' && !Array.isArray(cur.raises) ? cur.raises : {}), ...this.raises };
+      }
+      return { version: 1, devices: this.devices.filter(d => !d.test), raises: this.raises };
+    }, { space: 1, mode: 0o600 });
   }
+  // devices.json will not read right now (looked at again each time). While it does not, no raise on record can be checked.
+  get damaged() { this.json?.load(); return !!this.json?.damaged; }
   // Remote devices paired with a cookie (the PC's own passkey and the test device are not among them).
   paired() { return this.devices.filter(d => !d.test && !d.local); }
   // This PC's own passkey for big changes (set up from the page the first time, no code).
@@ -308,6 +320,7 @@ export class Guard {
     try { cred = verifyRegistration(credential, { challenge: ch, origin: a.origin, rpId: a.rpId }); }
     catch (e) { throw new GuardError(`The passkey was not accepted: ${e.message}.`, 400); }
     if (this.devices.some(d => d.credential?.id === cred.id)) throw new GuardError('That passkey is already paired.', 400);
+    this.json?.assertWritable();   // a damaged devices.json is repaired first, before a code is spent or the list changes
     this.codes.delete(rec.code);   // a code works once
     const removed = rec.startOver ? this.devices.splice(0).filter(d => !d.test) : [];
     const token = b64u(randomBytes(32));
@@ -369,6 +382,7 @@ export class Guard {
       try { cred = verifyRegistration(stepUp.enroll, { challenge: ch, origin: a.origin, rpId: a.rpId }); }
       catch (e) { return fail(`The passkey was not accepted: ${e.message}.`); }
       if (this.devices.some(d => d.credential?.id === cred.id)) return fail('That passkey is already known.');
+      this.json?.assertWritable();
       const now = iso(this.now());
       const holder = { id: `d${randomBytes(5).toString('hex')}`, label: 'This PC (Windows Hello)', rpId: a.rpId, origin: a.origin, tokenHash: '', local: true, credential: { ...cred, transports: cleanTransports(stepUp.enroll.transports) }, created: now, lastSeen: now, via: 'set up on this PC' };
       this.devices.push(holder);
@@ -542,6 +556,9 @@ export function pairAlert(r) {
 // At start: a project at Trusted with no raise the guard can check drops to Auto, with a note and a push.
 export function dropUnbackedTrusted({ hub, guard, push, warn = s => console.warn(s) }) {
   const dropped = [];
+  // A damaged devices.json holds no passkey the check could find, so every Trusted project would look unbacked: nothing is lowered,
+  // and no raise is cleared, until the file is repaired (the banner says so). The next start checks again.
+  if (guard.damaged) { warn(`devices.json is damaged, so Trusted projects were left as they are; repair it, then restart to check them.`); return dropped; }
   for (const p of hub.projects.values()) {
     const key = projectKey(p.dir);
     if (hub.permissionMode(p) !== 'trusted' || guard.raiseBacked(key)) continue;

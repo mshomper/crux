@@ -15,6 +15,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { jsonFile } from './safe-json.mjs';
 import { questionOpen, askedBefore } from '../public/questions.js';
 import { HUB_THREAD } from '../public/all-projects.js';
 import { nameText } from '../public/agent-name.js';   // orchestrators by their project and "vN" (crux v6)
@@ -153,16 +154,24 @@ export class Push {
     this.sentDesk = new Set();
     this.ctx = null;            // the hub's live state, from the latest handle() or resume()
     this.subsFile = join(dir, 'push-subscriptions.json');
-    this.subs = existsSync(this.subsFile) ? safeJson(this.subsFile, []) : [];
+    // push-subscriptions.json, the desk follow-ups and the VAPID keys go through the settings guard too (lib/safe-json.mjs).
+    this.subsJson = jsonFile(this.subsFile, { kind: 'array', label: 'Phone notification devices' });
+    const subsRead = this.subsJson.load();
+    this.subsLoadedDamaged = this.subsJson.damaged;
+    this.subs = Array.isArray(subsRead) ? subsRead : [];
     // PC notices whose 3-minute phone follow-up is still due: card id -> { card, due }. Kept on disk, so a hub restart
     // inside those 3 minutes does not lose the follow-up (resume() picks them up).
     this.followFile = join(dir, 'desk-followups.json');
-    const saved = existsSync(this.followFile) ? safeJson(this.followFile, []) : [];
+    this.followJson = jsonFile(this.followFile, { kind: 'array', label: 'Phone follow-ups' });
+    const saved = this.followJson.load() || [];
     this.follow = new Map((Array.isArray(saved) ? saved : []).filter(f => f?.card?.card && Number.isFinite(f.due)).map(f => [f.card.card, f]));
     // Decision 64: every decision notified (PC or phone, or in a digest), by project, kept across restarts, so a
     // decision a later summary names again never notifies twice.
     this.decisionsFile = join(dir, 'notified-decisions.json');
-    const told = existsSync(this.decisionsFile) ? safeJson(this.decisionsFile, []) : [];
+    // notified-decisions.json goes through the settings guard (lib/safe-json.mjs): a damaged one is kept with a copy and not written
+    // over; until it reads again the hub still knows what it told you this run, and may repeat one notice after a restart.
+    this.decisionsJson = jsonFile(this.decisionsFile, { kind: 'array', label: 'Decision notices sent' });
+    const told = this.decisionsJson.load() || [];
     this.decisionsSent = new Set(Array.isArray(told) ? told.filter(k => typeof k === 'string') : []);
     // A summary's grouped notice (decision 64) is taken down only once every card in it is settled: card key -> group.
     this.memberOf = new Map();
@@ -219,7 +228,8 @@ export class Push {
   }
   saveDecisions() {
     while (this.decisionsSent.size > DECISIONS_KEPT) this.decisionsSent.delete(this.decisionsSent.values().next().value);
-    try { mkdirSync(this.dir, { recursive: true }); writeFileSync(this.decisionsFile, JSON.stringify([...this.decisionsSent]), { mode: 0o600 }); } catch { }
+    // What the file holds (a list repaired by hand since start) joins this run's, so a repair is never undone by the next save.
+    try { this.decisionsJson.update(cur => [...new Set([...(Array.isArray(cur) ? cur.filter(k => typeof k === 'string') : []), ...this.decisionsSent])].slice(-DECISIONS_KEPT), { space: 0, mode: 0o600 }); } catch { }   // damaged: refused, and shown on the page
   }
 
   async lib() {
@@ -230,20 +240,33 @@ export class Push {
   // Generated on this machine the first time, then reused. The private key never leaves ~/.crux-hub.
   async keys() {
     if (this._keys) return this._keys;
-    const file = join(this.dir, 'vapid.json');
-    let k = existsSync(file) ? safeJson(file, null) : null;
+    const j = jsonFile(join(this.dir, 'vapid.json'), { kind: 'object', label: 'Notification keys' });
+    let k = j.load();
     if (!k?.publicKey || !k?.privateKey) {
+      // A damaged key file is never replaced by new keys: every phone's subscription belongs to the old ones.
+      if (j.damaged) throw new Error('vapid.json is damaged, so no notification can be sent until it is repaired by hand (or deleted, which means pairing phones for notifications again).');
       k = (await this.lib()).generateVAPIDKeys();
-      mkdirSync(this.dir, { recursive: true });
-      writeFileSync(file, JSON.stringify(k, null, 2), { mode: 0o600 });
+      j.write(k, { mode: 0o600 });
     }
     return (this._keys = k);
   }
 
-  save() { mkdirSync(this.dir, { recursive: true }); writeFileSync(this.subsFile, JSON.stringify(this.subs, null, 2), { mode: 0o600 }); }
+  // A damaged push-subscriptions.json is refused (DamagedFileError). Started on an empty list because it would not read, and repaired by
+  // hand since: its devices come back, with what was added in this run on top.
+  save() {
+    this.subsJson.update(cur => {
+      if (this.subsLoadedDamaged) {
+        this.subsLoadedDamaged = false;
+        const theirs = Array.isArray(cur) ? cur : [];
+        this.subs = [...theirs.filter(s => !this.subs.some(m => m.endpoint === s.endpoint)), ...this.subs];
+      }
+      return this.subs;
+    }, { mode: 0o600 });
+  }
 
   subscribe(sub, label = '') {
     if (!sub?.endpoint || !/^https:\/\//.test(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) throw new Error('Not a push subscription');
+    this.subsJson.assertWritable();   // a damaged list is repaired first: nothing changes in memory that the file cannot keep
     this.subs = this.subs.filter(s => s.endpoint !== sub.endpoint);
     this.subs.push({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth }, label: String(label).slice(0, 60), added: new Date().toISOString() });
     this.save();
@@ -252,6 +275,7 @@ export class Push {
 
   unsubscribe(endpoint) {
     const n = this.subs.length;
+    this.subsJson.assertWritable();
     this.subs = this.subs.filter(s => s.endpoint !== endpoint);
     if (this.subs.length !== n) this.save();
     return n - this.subs.length;
@@ -488,7 +512,7 @@ export class Push {
     if (this.follow.delete(cardId)) this.saveFollow();
   }
   saveFollow() {
-    try { mkdirSync(this.dir, { recursive: true }); writeFileSync(this.followFile, JSON.stringify([...this.follow.values()]), { mode: 0o600 }); } catch { }
+    try { this.followJson.update(() => [...this.follow.values()], { space: 0, mode: 0o600 }); } catch { }   // damaged: refused, and shown on the page
   }
 
   // At hub start: follow-ups still due from before a restart run at their time (at once if it has passed).
@@ -524,7 +548,8 @@ export class Push {
     }));
     if (gone) {
       const dropped = this.subs.filter(s => s.gone);
-      this.subs = this.subs.filter(s => !s.gone); this.save();
+      this.subs = this.subs.filter(s => !s.gone);
+      try { this.save(); } catch (e) { console.warn(`Push devices not saved: ${e.message}`); }   // a damaged list is refused and shown on the page
       this.onDropped?.(dropped);   // decision 47: a change to the push devices is always told
     }
     return ok;

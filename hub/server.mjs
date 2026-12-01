@@ -12,6 +12,7 @@ import { parseQuickPicks } from './lib/quick.mjs';
 import { checkRequest, checkAttachmentRead, extraHosts } from './lib/access.mjs';
 import { decodeDataUrl, servedHeaders, MAX_UPLOAD } from './lib/attachments.mjs';
 import { Push } from './lib/push.mjs';
+import { damage, damageNote } from './lib/safe-json.mjs';
 import { MODELS, EFFORTS } from './lib/agent-types.mjs';
 import { HubSettings, projectKey } from './lib/settings.mjs';
 import { launchSpec, saveLaunch, startDetached, logFile, testHubWithoutAgents, testHubFolderError, testPairError, pageBuild, inTemp, dataDir, isolateNonLiveData } from './lib/relaunch.mjs';
@@ -72,9 +73,9 @@ if (folderError) { console.error(folderError); process.exit(1); }
 let projects = args.map(a => resolve(a));
 // hub.json may also hold { "defaults": { "worker": { "model": "sonnet", "effort": "medium" }, "orchestrator": {...} } }.
 let hubCfg = {};
-if (existsSync(cfg)) {
-  try { hubCfg = JSON.parse(readFileSync(cfg, 'utf8').replace(/^﻿/, '')); } catch (e) { console.warn(`Could not read ${cfg}: ${e.message}`); }
-}
+// Through the settings guard (lib/safe-json.mjs): a hub.json that will not parse is kept, copied once, never written over (the
+// page's banner says so), and the hub starts without its project list.
+if (existsSync(cfg)) hubCfg = readHubConfig(cfg);
 if (!projects.length && (!noAgents || tempHome)) projects = (hubCfg.projects || []).map(p => resolve(p)).filter(p => existsSync(p) || !BUNDLED);
 if (!projects.length && !BUNDLED) projects = [process.cwd()];
 // The account the agents run on (decision 78 A): the Account card's choice, Plan sign-in or API key. An API key set in the
@@ -169,6 +170,13 @@ const voiceNames = () => ['Conductor', ...[...hub.projects.values()].flatMap(p =
 // guard-off in this folder, or CRUX_HUB_GUARD=off, switches the whole guard off (read at start).
 const guard = new Guard({ port, interactive: !!process.stdout.isTTY, off: guardOff({ env: process.env, hubDir: here }) });
 const alert = makeAlert({ hub, push });
+// The settings guard (plan Phase A): a data file that will not read is kept, copied once and never written over (lib/safe-json.mjs).
+// Each spell of damage is told once: a banner on the page (the page's state and the 'damaged' event), one phone notice and one line in
+// each project's orchestrator thread. Files that broke while the hub was starting are told now, as soon as this is listening.
+damage.subscribe(ev => {
+  hub.emit({ type: 'damaged', files: damage.list() });
+  if (ev.kind === 'damaged') alert({ title: `${ev.name} is damaged`, note: damageNote(ev) });
+});
 push.onDropped = subs => { for (const s of subs) alert({ title: `Notifications stopped: ${s.label || 'a device'}`, note: `${s.label || 'A device'} stopped getting the hub's notifications: its browser dropped the subscription.` }); };
 if (testPair) guard.testPair();
 // Anything an agent wrote (decision pages and their pictures, the roll-up, posted visuals) runs, if at all, in a
@@ -281,7 +289,7 @@ const routes = {
   // The conductor alone (its events change often; the page reads this instead of the whole state), and one entry's words.
   'GET /api/conductor': () => ({ conductor: hub.conductor?.view() || null, seq: streamSeq }),
   'GET /api/entry': ({ project, id }) => hub.entryBody(project, id),
-  'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, setup: { needed: setupState(false).needed } }),
+  'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),
   // Decision 50: one decision's brief, for the card's pop-up (read only, like the state).
   'GET /api/older': ({ project, thread, before, ts }) => hub.older(project, thread, before, ts),
   // Search chat and summaries in a project's log, archive included: words must all appear. { hits: [{ id, ts, type, thread, from, snippet }] }
