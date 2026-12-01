@@ -65,7 +65,7 @@ test('a touch long-press shows it after 450 ms, hides it after the finger lifts,
   assert.equal(s.timers.at(-1).ms, TIP_PRESS_MS);
   s.run(TIP_PRESS_MS); assert.equal(s.on(), true);
   s.fire('touchend', b, { pointerType: 'touch' });
-  assert.equal(s.timers.at(-1).ms, TIP_TOUCH_HIDE_MS);
+  assert.ok(s.timers.some(t => t.live && t.ms === TIP_TOUCH_HIDE_MS), 'hidden 900 ms after the finger lifts');
   assert.equal(s.fire('click', b).prevented, true, 'the click after a long-press is swallowed');
   assert.equal(s.fire('click', b).prevented, false, 'the next click is a real one');
   const t = stage(), c = t.button();
