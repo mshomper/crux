@@ -1,0 +1,394 @@
+// The git watch (git panel plan, Phase C1): one GitWatch per project, polling git and GitHub (gh) every 90 seconds and on Refresh.
+//
+// It reads, it never changes anything in the repo except `git fetch --prune` (the hub's own call, no auto-gc). Every command goes
+// through the repo's one async queue (lib/git-queue.mjs), 15 s each, so a slow network never freezes the hub and the decisions
+// desk's pushes take turns with the polls. Plain functions plus an injected runner, so tests fake git and gh (nothing real runs).
+//
+//  - state: worktrees, the main folder against origin/main, open PRs with their checks, recent runs, the commit graph. Built in memory,
+//    rebuilt by every poll, served by GET /api/git/<project> (never logged).
+//  - events: pushes, force pushes, branch made or deleted, PR merged or closed, CI failed. Each is one `git_event` in events.jsonl
+//    (fixed fields only), so the feed is rebuilt after a restart. Who did it: a push or merge an agent ran through the hub is recorded
+//    from its tool RESULT (see hubMade below) and matched here; anything else came from outside the hub.
+//  - wakes: the events that would wake the orchestrator are worked out and written down as `git_would_wake` with the exact message
+//    text, and sent nowhere (phase C2 turns the sending on). One message per poll at most; each event key is sent once, ever
+//    (git-seen.json, through safe-json). A missing or damaged git-seen.json means: everything seen now counts as seen, wake nothing.
+//    While the project is paused, wakes are held and sent after Resume.
+//  - the message has fixed fields only: never a commit message, PR title or body (anyone who can open a PR could write them), and a
+//    branch or check name only when it is plain characters.
+import { join } from 'node:path';
+import { jsonFile } from './safe-json.mjs';
+
+export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
+const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
+const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
+const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
+const KEEP_KEYS = 4000, KEEP_HUBMADE = 200, HUBMADE_MS = 14 * 24 * 3600e3, FEED_SHOWN = 100;
+
+// ---------- small pure helpers ----------
+const first = e => String(e?.stderr || e?.message || e || '').split(/\r?\n/).find(Boolean)?.slice(0, 160) || 'error';
+export const plainBranch = b => (/^[\w][\w./-]{0,99}$/.test(String(b || '')) ? String(b) : null);
+export const plainName = s => (/^[\w][\w .:/()#+-]{0,59}$/.test(String(s || '')) ? String(s) : null);
+export const plainLogin = s => (/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(String(s || '')) ? String(s) : null);
+export const plainSha = s => (/^[0-9a-f]{7,40}$/i.test(String(s || '')) ? String(s).toLowerCase() : null);
+const short = s => (plainSha(s) ? String(s).slice(0, 7) : null);
+const runUrl = u => (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+$/.test(String(u || '')) ? String(u) : null);
+const branchOf = ref => String(ref || '').replace(/^refs\/heads\//, '');
+const samePath = (a, b) => String(a).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === String(b).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+export const isMainRef = ref => branchOf(ref) === 'main';
+
+// `git worktree list --porcelain` -> [{ path, branch, detached }]
+export function parseWorktrees(text) {
+  const out = [];
+  for (const block of String(text || '').split(/\r?\n\r?\n/).filter(b => b.trim())) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1]?.trim();
+    if (!path) continue;
+    const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1]?.trim() || null;
+    out.push({ path, branch, detached: /^detached$/m.test(block) });
+  }
+  return out;
+}
+
+// `git log --format=%H%x00%P%x00%an%x00%at%x00%s%x00%D` -> commits for the graph (the page draws the lanes).
+export function parseLog(text) {
+  const out = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [sha, parents, author, at, subject, refs] = line.split('\0');
+    if (!plainSha(sha)) continue;
+    out.push({ sha, parents: (parents || '').split(' ').filter(Boolean), author: author || '', at: Number(at) * 1000 || 0, subject: subject || '',
+      refs: (refs || '').split(',').map(s => s.trim().replace(/^HEAD -> /, '')).filter(Boolean) });
+  }
+  return out;
+}
+
+// The checks on one PR or run, boiled down: failing > pending > passing > none.
+export function rollup(checks) {
+  const list = Array.isArray(checks) ? checks : [];
+  if (!list.length) return 'none';
+  const bad = c => ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR'].includes(String(c.conclusion || c.state || '').toUpperCase());
+  const wait = c => !c.conclusion && !['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(String(c.state || '').toUpperCase()) && String(c.status || c.state || '').toUpperCase() !== 'COMPLETED';
+  if (list.some(bad)) return 'failing';
+  if (list.some(wait)) return 'pending';
+  return 'passing';
+}
+
+// What a command an agent ran did to GitHub: `git push` (the branches it names, or the current one) and `gh pr merge|close N`.
+// Never run as a shell: only read for words. Returns [{ kind: 'push', remote, branches: [..]|null } | { kind: 'merge'|'close', pr }].
+export function parseGitCommand(command) {
+  const out = [];
+  for (const seg of String(command || '').split(/&&|\|\||;|\n/).map(s => s.trim()).filter(Boolean)) {
+    const words = seg.match(/"[^"]*"|'[^']*'|\S+/g)?.map(w => w.replace(/^["']|["']$/g, '')) || [];
+    const gi = words.indexOf('git');
+    if (gi === 0 || (gi > 0 && /^(env|sudo|command)$/.test(words[0]))) {
+      const rest = words.slice(gi + 1);
+      // git [-C dir] [-c k=v] push [flags] [remote] [refspec...]
+      let i = 0;
+      while (i < rest.length && rest[i].startsWith('-')) i += (rest[i] === '-C' || rest[i] === '-c') ? 2 : 1;
+      if (rest[i] === 'push') {
+        const args = rest.slice(i + 1).filter(w => !w.startsWith('-'));
+        const remote = args[0] || null;
+        const branches = args.slice(1).map(r => branchOf(r.replace(/^\+/, '').split(':').pop())).filter(b => b && b !== 'HEAD');   // a bare HEAD is the current branch: read from git then
+        out.push({ kind: 'push', remote, branches: branches.length ? branches : null, force: /(^|\s)(-f|--force|--force-with-lease(=\S+)?)(\s|$)/.test(seg) || args.some(a => a.startsWith('+')) });
+      }
+      continue;
+    }
+    const ghi = words.findIndex(w => /(^|[\\/])gh(\.exe)?$/.test(w));
+    if (ghi >= 0 && words[ghi + 1] === 'pr' && ['merge', 'close'].includes(words[ghi + 2])) {
+      const pr = words.slice(ghi + 3).find(w => /^#?\d+$/.test(w));
+      if (pr) out.push({ kind: words[ghi + 2], pr: Number(pr.replace('#', '')) });
+    }
+  }
+  return out;
+}
+
+// ---------- who did it: what the hub saw its agents do ----------
+// Recorded from a tool RESULT that was not an error (a denied or failed push is never recorded): { kind, agent, ref, sha, pr, mergeCommit, ts }.
+export class HubMade {
+  constructor(file, { now = () => Date.now() } = {}) {
+    this.now = now;
+    this.json = file ? jsonFile(file, { kind: 'array', label: 'Pushes and merges the hub saw' }) : null;
+    const saved = this.json?.load();
+    this.list = Array.isArray(saved) ? saved.filter(r => r && typeof r === 'object') : [];
+  }
+  add(rec) {
+    this.list.push({ ...rec, ts: rec.ts ?? this.now() });
+    const cutoff = this.now() - HUBMADE_MS;
+    this.list = this.list.filter(r => r.ts >= cutoff).slice(-KEEP_HUBMADE);
+    try { this.json?.update(() => this.list, { space: 0 }); } catch { }   // damaged: kept in memory, shown on the page
+  }
+  // A push of exactly this commit to this branch.
+  push(ref, sha) {
+    const b = branchOf(ref), s = plainSha(sha);
+    return this.list.find(r => r.kind === 'push' && s && r.sha && (r.sha === s || r.sha.startsWith(s) || s.startsWith(r.sha)) && (!r.ref || branchOf(r.ref) === b)) || null;
+  }
+  // A merge or close of this PR: the number and, when the hub could read it, the merge commit.
+  pr(kind, number, mergeCommit = null) {
+    const m = plainSha(mergeCommit);
+    return this.list.find(r => r.kind === kind && r.pr === number && (!r.mergeCommit || !m || r.mergeCommit === m || r.mergeCommit.startsWith(m) || m.startsWith(r.mergeCommit))) || null;
+  }
+  branches() { return new Set(this.list.filter(r => r.kind === 'push' && r.ref && !isMainRef(r.ref) && branchOf(r.ref) !== 'docs/decisions').map(r => branchOf(r.ref))); }
+}
+
+// ---------- the events and what wakes ----------
+// raw: { activity: [], runs: [], closed: [], prs: [] } as gh gave them; returns events with fixed fields only:
+// { key, kind, ref, pr, actor, hubMade, sha, run, wouldWake, at }.
+export function classify(raw, { hubMade, workerBranches = new Set(), login = null } = {}) {
+  const out = [];
+  const actor = x => { const l = plainLogin(x?.login || x); return l ? (login && l.toLowerCase() === login.toLowerCase() ? 'you' : l) : 'unknown'; };
+  for (const a of raw.activity || []) {
+    const ref = plainBranch(branchOf(a.ref)); if (!ref) continue;
+    const type = String(a.activity_type || '');
+    const kind = { push: 'push', force_push: 'force_push', branch_creation: 'branch_created', branch_deletion: 'branch_deleted' }[type];
+    if (!kind) continue;   // PR merges come from the closed-PR list, which names the PR
+    const sha = plainSha(a.after), mine = kind === 'push' || kind === 'force_push' ? !!hubMade?.push(ref, sha) : false;
+    const ev = { key: `a:${a.id}`, kind, ref, pr: null, actor: actor(a.actor), hubMade: mine, sha: short(sha), run: null, at: a.timestamp || null, wouldWake: null };
+    if (kind === 'push' || kind === 'force_push') ev.recheck = () => !!hubMade?.push(ref, sha);
+    if (kind === 'push' && isMainRef(ref) && !mine) ev.wouldWake = 'push_to_main_outside';
+    if (kind === 'force_push' && workerBranches.has(ref) && !mine) ev.wouldWake = 'force_push_worker_branch';
+    out.push(ev);
+  }
+  for (const r of raw.runs || []) {
+    if (String(r.status).toLowerCase() !== 'completed' || String(r.conclusion).toLowerCase() !== 'failure') continue;
+    out.push({ key: `r:${r.databaseId}`, kind: 'ci_failed', ref: 'main', pr: null, actor: null, hubMade: false, sha: short(r.headSha), run: Number(r.databaseId) || null, url: runUrl(r.url), check: plainName(r.name), at: null, wouldWake: 'ci_failed_main' });
+  }
+  for (const p of raw.prs || []) {
+    if (p.ci !== 'failing' || !workerBranches.has(p.branch)) continue;
+    const bad = (p.checks || []).find(c => ['FAILURE', 'TIMED_OUT', 'ERROR'].includes(String(c.conclusion || c.state).toUpperCase()));
+    out.push({ key: `c:${p.number}:${p.headSha}`, kind: 'ci_failed', ref: plainBranch(p.branch), pr: p.number, actor: null, hubMade: false, sha: short(p.headSha), run: null, url: runUrl(bad?.detailsUrl), check: plainName(bad?.name), at: null, wouldWake: 'ci_failed_pr' });
+  }
+  for (const c of raw.closed || []) {
+    const merged = !!c.mergedAt, number = Number(c.number); if (!number) continue;
+    const kind = merged ? 'pr_merged' : 'pr_closed';
+    const mc = plainSha(c.mergeCommit?.oid);
+    const mine = !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null);
+    out.push({ key: `p:${number}:${merged ? 'merged' : 'closed'}`, kind, ref: plainBranch(c.headRefName), pr: number, actor: actor(merged ? c.mergedBy : null), hubMade: mine, sha: short(mc), run: null, at: c.mergedAt || c.closedAt || null, wouldWake: mine ? null : 'pr_closed_outside',
+      recheck: () => !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null) });
+  }
+  return out;
+}
+
+// The one message for a poll's wake events. Fixed fields only (see the header).
+export function wakeMessage(events) {
+  const lines = [];
+  for (const e of events) {
+    if (e.wouldWake === 'ci_failed_main' || e.wouldWake === 'ci_failed_pr') {
+      const parts = [e.pr ? `PR #${e.pr}` : 'main', e.ref && e.pr ? `branch ${e.ref}` : null, e.check ? `check ${e.check}` : null, e.run ? `run ${e.run}${e.url ? ` (${e.url})` : ''}` : null].filter(Boolean);
+      lines.push(`- CI failed: ${parts.join(', ')}`);
+    } else if (e.wouldWake === 'push_to_main_outside') lines.push(`- Push to main from outside the hub: by ${e.actor}, ${e.sha ? `now at ${e.sha}` : 'sha not read'}`);
+    else if (e.wouldWake === 'force_push_worker_branch') lines.push(`- Force push to a worker's branch ${e.ref}: by ${e.actor}${e.sha ? `, now at ${e.sha}` : ''}`);
+    else if (e.wouldWake === 'pr_closed_outside') lines.push(`- PR #${e.pr} ${e.kind === 'pr_merged' ? 'merged' : 'closed'} outside the hub: by ${e.actor}${e.sha ? `, ${e.sha}` : ''}`);
+  }
+  return lines.length ? `[From the hub · GitHub]\n${lines.join('\n')}` : '';
+}
+
+// ---------- the watch ----------
+export class GitWatch {
+  // run(cmd, args, cwd) -> Promise<stdout> (rejects on failure): the repo's queued runner. log: the project's EventLog.
+  // isPaused(): true holds wakes. send(text, events): leave out in C1 (wakes are only written down). workerBranches(): extra branch names.
+  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, timers = { setTimeout, clearTimeout } }) {
+    Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, timers });
+    this.hubMade = new HubMade(hubMadeFile, { now });
+    this.seenJson = seenFile ? jsonFile(seenFile, { kind: 'object', label: 'GitHub events already seen' }) : null;
+    const saved = this.seenJson?.load();
+    // Missing or damaged: this poll's events all count as seen, and nothing wakes (a restart can never repeat what it cannot remember).
+    this.baseline = !saved || typeof saved !== 'object' || !Array.isArray(saved.seen);
+    this.seen = new Set(this.baseline ? [] : saved.seen);
+    this.sent = new Set(!this.baseline && Array.isArray(saved.sent) ? saved.sent : []);
+    this.pending = new Map();   // would-wake events held back (paused), tried again each poll
+    this.state = { project: name, checkedAt: null, reachedAt: null, errors: [], gh: { available: null, signedIn: null, login: null }, main: null, worktrees: [], prs: [], runs: [], graph: [] };
+    this.polling = null; this.lastPollAt = 0; this.refs = null; this.timer = null; this.ghCmd = null;
+    this.running = false; this.failures = 0;   // polls in a row that reached neither git nor GitHub
+    this.held1 = new Map();                    // key -> event: a push or merge not yet matched to the hub's own, held one poll (see take)
+  }
+
+  // Polls every 90 s; while neither git nor GitHub can be reached it backs off (180 s, 360 s, ... at most 10 minutes) and is back to 90 s
+  // after the first good poll. Each poll schedules the next, so a slow one never overlaps itself.
+  start() { if (!this.running) { this.running = true; this.tick(); } }
+  tick() {
+    return this.poll().catch(() => { }).finally(() => {
+      if (!this.running) return;
+      this.timer = this.timers.setTimeout(() => this.tick(), this.nextDelay());
+      this.timer.unref?.();
+    });
+  }
+  nextDelay() { return this.failures ? Math.min(this.intervalMs * 2 ** this.failures, BACKOFF_MAX_MS) : this.intervalMs; }
+  stop() { this.running = false; if (this.timer) { this.timers.clearTimeout(this.timer); this.timer = null; } }
+
+  // Refresh: at most once per 15 s; a poll already running is the answer.
+  refresh() {
+    if (this.polling) return this.polling;
+    if (this.now() - this.lastPollAt < REFRESH_GAP_MS) return Promise.resolve(this.view());
+    return this.poll();
+  }
+
+  async gh(args) {
+    const cands = this.ghCmd ? [this.ghCmd] : GH;
+    let lastErr;
+    for (const c of cands) {
+      try { const out = await this.run(c, args, this.dir); this.ghCmd = c; this.state.gh.available = true; return out; }
+      catch (e) { lastErr = e; if (e.code === 'ENOENT') { this.state.gh.available = false; continue; } throw e; }
+    }
+    throw lastErr;
+  }
+
+  poll() {
+    if (this.polling) return this.polling;
+    this.polling = this.doPoll().finally(() => { this.polling = null; });
+    return this.polling;
+  }
+
+  async doPoll() {
+    this.lastPollAt = this.now();
+    const errors = [], st = this.state;
+    const good = new Set();   // the steps that worked, by label
+    const tryStep = async (label, fn, dflt) => { try { const v = await fn(); good.add(label); return v; } catch (e) { errors.push(`${label}: ${first(e)}`); return dflt; } };
+    // 1. fetch (the hub's own call; --no-auto-gc so a poll never starts a repack)
+    const fetched = await tryStep('git fetch', async () => { await this.run('git', ['fetch', '--prune', '--no-auto-gc', 'origin'], this.dir); return true; }, false);
+    // 2. local state: worktrees, the main folder, branches
+    const trees = parseWorktrees(await tryStep('worktrees', () => this.run('git', ['worktree', 'list', '--porcelain'], this.dir), ''));
+    const worktrees = [];
+    for (const w of trees.slice(0, 20)) {
+      const dirty = await tryStep(`status ${w.branch || 'detached'}`, async () => (await this.run('git', ['status', '--porcelain'], w.path)).split(/\r?\n/).filter(Boolean).length, null);
+      worktrees.push({ path: w.path, branch: w.branch || (w.detached ? '(detached)' : '(none)'), dirty, main: samePath(w.path, this.dir), mine: /[\\/]\.claude[\\/]worktrees[\\/]/i.test(w.path) && !/[\\/]decisions$/i.test(w.path) });
+    }
+    const mainTree = worktrees.find(w => w.main) || null;
+    const main = { branch: mainTree?.branch || '(unknown)', dirty: mainTree?.dirty ?? null, head: null, remote: null, ahead: null, behind: null, upToDate: null };
+    await tryStep('main', async () => {
+      main.head = (await this.run('git', ['rev-parse', 'HEAD'], this.dir)).trim();
+      main.remote = (await this.run('git', ['rev-parse', 'refs/remotes/origin/main'], this.dir)).trim();
+      const [a, b] = (await this.run('git', ['rev-list', '--left-right', '--count', 'HEAD...refs/remotes/origin/main'], this.dir)).trim().split(/\s+/).map(Number);
+      Object.assign(main, { ahead: a, behind: b, upToDate: a === 0 && b === 0 });
+    });
+    // 3. GitHub: sign-in, open PRs with checks, closed PRs, runs, activity
+    let reached = false;
+    const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
+    st.gh.login = login || null;
+    // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
+    // timeout) and the next poll is later (see nextDelay).
+    const down = !fetched && !reached;
+    this.failures = down ? this.failures + 1 : 0;
+    if (down) errors.push('GitHub and the remote were not reached, so the rest of this poll was skipped');
+    const prsRaw = down ? null : await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
+    const prs = (prsRaw || st.prs.map(p => ({ ...p, headRefName: p.branch, headRefOid: p.headSha, statusCheckRollup: p.checks, author: { login: p.author } }))).map(p => ({
+      number: p.number, title: String(p.title || ''), branch: p.headRefName, headSha: p.headRefOid || null, draft: !!p.isDraft, author: p.author?.login || null, mergeable: p.mergeable || null,
+      checks: (p.statusCheckRollup || []).map(c => ({ name: c.name || c.context || '', status: c.status || '', conclusion: c.conclusion || '', state: c.state || '', detailsUrl: c.detailsUrl || c.targetUrl || '' })),
+      ci: rollup(p.statusCheckRollup)
+    }));
+    const closed = down ? [] : await tryStep('closed PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'closed', '--limit', '10', '--json', 'number,headRefName,mergedAt,mergedBy,closedAt,mergeCommit']) || '[]'), []);
+    const runs = down ? [] : await tryStep('runs', async () => JSON.parse(await this.gh(['run', 'list', '--branch', 'main', '--limit', '5', '--json', 'databaseId,status,conclusion,headSha,name,url']) || '[]'), []);
+    let activity = down ? [] : await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
+    if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
+    if (prsRaw || closed.length || runs.length) reached = true;
+    // 4. the graph
+    const graph = await tryStep('graph', async () => {
+      const known = new Set((await this.run('git', ['for-each-ref', '--format=%(refname)'], this.dir)).split(/\r?\n/).filter(Boolean));
+      const want = ['refs/remotes/origin/main', 'refs/remotes/origin/docs/decisions', ...prs.map(p => `refs/remotes/origin/${p.branch}`), ...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => `refs/heads/${w.branch}`)].filter(r => known.has(r));
+      if (!want.length) return [];
+      return parseLog(await this.run('git', ['log', '--date-order', '-n', '200', '--format=%H%x00%P%x00%an%x00%at%x00%s%x00%D', ...[...new Set(want)]], this.dir));
+    }, []);
+    // 5. events
+    const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
+    const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
+    Object.assign(st, { checkedAt: this.now(), errors, main, worktrees, prs, runs, graph, ...(reached || fetched ? { reachedAt: this.now() } : {}), fetched });
+    // A first look counts as done only when the activity, the runs and the closed PRs were all really read: a poll made offline
+    // cannot be the baseline, or a later poll would file all the old events as news.
+    const complete = !down && good.has('closed PRs') && good.has('runs') && (good.has('activity') || good.has('ls-remote'));
+    this.take(events, complete);
+    return this.view();
+  }
+
+  // GitHub's activity list was not available: branches that appeared, moved or vanished since the last poll, from `git ls-remote`.
+  async refsActivity(tryStep) {
+    const text = await tryStep('ls-remote', () => this.run('git', ['ls-remote', '--heads', 'origin'], this.dir), null);
+    if (text === null) return [];
+    const now = new Map(String(text).split(/\r?\n/).filter(Boolean).map(l => { const [sha, ref] = l.split(/\s+/); return [ref, sha]; }));
+    const prev = this.refs; this.refs = now;
+    if (!prev) return [];
+    const out = [];
+    for (const [ref, sha] of now) {
+      if (!prev.has(ref)) out.push({ id: `f:${ref}:${sha}`, activity_type: 'branch_creation', ref, after: sha, actor: null, timestamp: new Date(this.now()).toISOString() });
+      else if (prev.get(ref) !== sha) out.push({ id: `f:${ref}:${sha}`, activity_type: 'push', ref, before: prev.get(ref), after: sha, actor: null, timestamp: new Date(this.now()).toISOString() });
+    }
+    for (const [ref, sha] of prev) if (!now.has(ref)) out.push({ id: `f:${ref}:gone:${sha}`, activity_type: 'branch_deletion', ref, before: sha, actor: null, timestamp: new Date(this.now()).toISOString() });
+    return out;
+  }
+
+  // New events: logged once each (the log is the feed after a restart), and the ones that would wake are worked out and written down.
+  take(events, complete = true) {
+    const logged = new Set(this.log.ofType('git_event').map(e => e.key));
+    const baseline = this.baseline;
+    const fresh = [];
+    // Held events come first. One that GitHub reports again is replaced by its fresh reading; one that it does not (the remote-branch
+    // fallback reports a change only once) is looked at again against what the hub has recorded since.
+    const todo = new Map(this.held1);
+    for (const e of events) todo.set(e.key, e);
+    for (const e of todo.values()) if (!events.includes(e) && e.recheck?.()) { e.hubMade = true; e.wouldWake = null; }
+    for (const e of todo.values()) {
+      if (this.seen.has(e.key)) continue;
+      // A push or merge that does not match one of the hub's own yet waits one more poll: the agent's tool result may be only seconds
+      // behind GitHub, and the hub's own merge must never be filed as outside.
+      if (!baseline && !e.hubMade && HOLD_KINDS.has(e.kind) && !this.held1.has(e.key)) { this.held1.set(e.key, e); continue; }
+      this.held1.delete(e.key);
+      this.seen.add(e.key);
+      if (logged.has(e.key)) continue;
+      const wake = !baseline && e.wouldWake ? e.wouldWake : null;
+      this.log.append('git_event', { key: e.key, kind: e.kind, ref: e.ref, pr: e.pr, actor: e.actor, hubMade: e.hubMade, sha: e.sha, run: e.run, at: e.at, woke: false, wouldWake: wake, ...(baseline ? { seeded: true } : {}) });
+      if (wake) { fresh.push(e); this.pending.set(e.key, e); }
+    }
+    // One message per poll, at most, for what is still unsent: held while paused, never twice.
+    // A damaged git-seen.json cannot promise "once, ever", so it holds every wake until it is repaired.
+    this.seenJson?.load();
+    const due = [...this.pending.values()].filter(e => !this.sent.has(e.key));
+    if (due.length && !this.isPaused() && !this.seenJson?.damaged) {
+      const text = wakeMessage(due);
+      if (text) {
+        if (this.send) this.send(text, due);   // C2 only: C1 never sends
+        else this.log.append('git_would_wake', { keys: due.map(e => e.key), text });
+        for (const e of due) { this.sent.add(e.key); this.pending.delete(e.key); }
+      }
+    } else if (due.length) this.state.held = due.length;
+    if (!due.length || !this.isPaused()) delete this.state.held;
+    if (baseline && complete) { this.baseline = false; this.seen.add(SETTLED); }
+    if (!baseline || complete) this.saveSeen();   // a baseline that is not finished is never saved: a restart must start it again
+  }
+
+  saveSeen() {
+    if (!this.seen.size) return;   // never an empty list as a good file
+    const cap = s => [...s].slice(-KEEP_KEYS);
+    this.seen = new Set(cap(this.seen)); this.sent = new Set(cap(this.sent));
+    try { this.seenJson?.update(() => ({ version: 1, seen: [...this.seen], sent: [...this.sent] }), { space: 0 }); } catch { }   // damaged: kept in memory, shown on the page
+  }
+
+  // An agent's push or merge, seen on its tool result (hub.onToolResult). read(...) reads the pushed sha now.
+  async recordToolResult({ agent, command, ok, cwd }) {
+    if (!ok) return [];   // a denied or failed call is never recorded
+    const made = [];
+    for (const c of parseGitCommand(command)) {
+      if (c.kind === 'push') {
+        const where = cwd || this.dir;
+        for (const branch of c.branches || [null]) {
+          let ref = branch, sha = null;
+          try {
+            if (!ref) ref = (await this.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], where)).trim();
+            sha = plainSha((await this.run('git', ['rev-parse', `refs/heads/${ref}`], where)).trim());
+          } catch { }
+          if (ref && sha) { const rec = { kind: 'push', agent, ref, sha, force: !!c.force }; this.hubMade.add(rec); made.push(rec); }
+        }
+      } else {
+        let mergeCommit = null;
+        if (c.kind === 'merge') { try { mergeCommit = plainSha(JSON.parse(await this.gh(['pr', 'view', String(c.pr), '--json', 'mergeCommit']))?.mergeCommit?.oid); } catch { } }
+        const rec = { kind: c.kind, agent, pr: c.pr, mergeCommit }; this.hubMade.add(rec); made.push(rec);
+      }
+    }
+    return made;
+  }
+
+  // What GET /api/git/<project> returns: the state and the feed (newest first), rebuilt from the log.
+  view() {
+    const feed = this.log.ofType('git_event').slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }));
+    return { ...this.state, you: this.state.gh.login, feed, wakes: 'logged', paused: this.isPaused() };
+  }
+}
+
+export const seenFileOf = dir => join(dir, '.crux', 'git-seen.json');
+export const hubMadeFileOf = dir => join(dir, '.crux', 'git-hub-made.json');

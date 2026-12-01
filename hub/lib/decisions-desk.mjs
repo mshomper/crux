@@ -9,6 +9,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ensureGitignore } from '../../crux/scripts/build.mjs';
 import { placeImages } from '../../crux/scripts/images.mjs';
+import { queueFor } from './git-queue.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const BUILD = resolve(here, '../../crux/scripts/build.mjs');
@@ -22,11 +23,13 @@ function findGh() {
 }
 
 // gh(args, cwd) -> Promise<stdout>. Replaceable in tests.
-export const runGh = (args, cwd) => new Promise((res, rej) =>
-  execFile(findGh(), args, { cwd, timeout: 60000, windowsHide: true }, (e, out, err) => e ? rej(new Error(String(err || e.message).trim())) : res(String(out))));
+// Both take their turn in the project's one git queue (lib/git-queue.mjs), shared with the git watch's polling, so a push here and a
+// fetch there never run in the same repo at once.
+export const runGh = (args, cwd) => queueFor(cwd).run(() => new Promise((res, rej) =>
+  execFile(findGh(), args, { cwd, timeout: 60000, windowsHide: true }, (e, out, err) => e ? rej(new Error(String(err || e.message).trim())) : res(String(out)))));
 
-export const gitAsync = (args, cwd) => new Promise((res, rej) =>
-  execFile('git', args, { cwd, timeout: 120000, windowsHide: true }, (e, out, err) => e ? rej(new Error(String(err || e.message).trim())) : res(String(out))));
+export const gitAsync = (args, cwd) => queueFor(cwd).run(() => new Promise((res, rej) =>
+  execFile('git', args, { cwd, timeout: 120000, windowsHide: true }, (e, out, err) => e ? rej(new Error(String(err || e.message).trim())) : res(String(out)))));
 
 export class DecisionsDesk {
   constructor({ projectDir, remote = 'origin', base = 'main', branch = 'docs/decisions', gh = runGh, build = BUILD, notice = () => {} }) {
