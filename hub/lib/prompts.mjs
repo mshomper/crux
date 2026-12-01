@@ -198,6 +198,8 @@ A test hub runs on any port but 4747 and 4748 (the live hub and its phone port),
 to folders in the temp folder. To stop a test hub you started, run \`node hub/tools/stop-test-hub.mjs <port>\`: the hub
 allows it only for a port you started a hub on. Never use Stop-Process, taskkill or kill by name, PID or port: those are
 hard stops, because the hub on 4747 could be hit.
+For stills of your work, start your app (crux: a --no-agents test hub from your worktree), then call take_stills with its address and a
+list of shots, and list the returned ids under visuals; don't write browser scripts.
 To give a new worktree its packages, run the project's own copy (not the worktree's): \`node <project>/hub/tools/worktree-setup.mjs
 link <worktree>\`, and \`unlink\` to remove it. Never delete a worktree's node_modules recursively (rm -rf, Remove-Item -Recurse):
 it is a link to the project's packages, and installing in that worktree changes the project's own.

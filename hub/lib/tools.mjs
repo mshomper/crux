@@ -5,6 +5,7 @@ import { ROLES as EXPEDITION_ROLES, HUB_ROLES as EXPEDITION_HUB_ROLES } from './
 import { howItRan } from './expedition-report.mjs';
 import { askOutside, draftOutside, makeImage, ASK_MAX_QUESTION, ASK_MAX_CONTEXT, DRAFT_MAX_INSTRUCTIONS, DRAFT_MAX_SOURCE, IMAGE_MAX_PROMPT } from './offload.mjs';
 import { ASPECT_RATIOS } from './providers.mjs';
+import { shotSchema, MAX_SHOTS } from './stills.mjs';
 
 const text = s => ({ content: [{ type: 'text', text: typeof s === 'string' ? s : JSON.stringify(s, null, 1) }] });
 const list = z.array(z.string()).optional().default([]);
@@ -70,6 +71,17 @@ export function cruxTools(hub, project, agent) {
     tool('post_visual', t('Show {{who}} a picture or a small self-contained HTML page from a file you wrote (png, jpg, gif, webp, svg, html; under 8 MB). Returns an id you can list under visuals in post_summary.'),
       { path: z.string().describe('Absolute path of the file.'), caption: z.string().max(200) },
       async ({ path, caption }) => { const ev = hub.postVisual(project, agent, path, caption); return out(`Posted visual ${ev.visual}.`); }),
+
+    // Decision 87 A: the hub drives Edge itself; agents write no browser scripts. Returns ids to list under visuals in post_summary.
+    tool('take_stills', t('Take pictures of a page running on this PC (your app, for crux a --no-agents test hub started from your worktree) and post them to {{who}}, like post_visual. url must be http://127.0.0.1 or http://localhost on a port other than 4747 and 4748. Up to 8 shots and 60 seconds a call; each shot is desktop (1280 px) or phone (390 px), with an optional light or dark scheme and steps (click, type, wait, scroll). Returns one id per picture to list under visuals in post_summary. Do not write browser scripts.'),
+      { url: z.string().max(300), shots: z.array(shotSchema).min(1).max(MAX_SHOTS) },
+      async ({ url, shots }) => {
+        try {
+          const { ids, note } = await hub.takeStills(project, agent, { url, shots });
+          return out(`Posted ${ids.length} still${ids.length === 1 ? '' : 's'}: ${ids.join(', ')}.${note ? ` Stopped early: ${note}` : ''} List them under visuals in post_summary.`);
+        }
+        catch (e) { return out(`No stills taken: ${e.message}`); }
+      }),
 
     tool('profile_read', t('Re-read part of {{who}}\'s profile: "core", "pack" (this project), "pack:<name>", "conventions", or "private" (only when the task needs it; give the reason; never copy it into files, commits or pages).'),
       { section: z.string(), reason: z.string().optional() },
@@ -359,7 +371,7 @@ export const outsideListed = (hub, project, agent, job = 'ask') => !!project && 
 const outsideImages = (hub, project, agent) => outsideListed(hub, project, agent, 'image') && hub.offload.plan(project.dir, 'image').mode === 'any';
 
 export function cruxToolNames(agent, hub = null, project = null) {
-  const names = ['board_index', 'board_read', 'post_entry', 'post_summary', 'propose_lesson', 'post_visual', 'profile_read', 'write_handoff'];
+  const names = ['board_index', 'board_read', 'post_entry', 'post_summary', 'propose_lesson', 'post_visual', 'take_stills', 'profile_read', 'write_handoff'];
   if (outsideListed(hub, project, agent, 'ask')) names.push('ask_outside_model');
   if (outsideListed(hub, project, agent, 'draft')) names.push('draft_with_outside_model');
   if (outsideImages(hub, project, agent)) names.push('make_image');
