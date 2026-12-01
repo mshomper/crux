@@ -26,7 +26,7 @@ export const DUE_MS = 28 * DAY;      // a rotation runs when the oldest live eve
 export const KEEP_TAIL = 20;         // messages kept in full for each thread whose agent is still there (they may be undelivered)
 
 // The kinds that go to the archive when they are old. Every other kind is small and carried forever.
-export const PRUNABLE = new Set(['message', 'summary', 'approval', 'approval_result', 'permission_answer', 'usage', 'plan_usage', 'agent_busy', 'check_shadow', 'visual', 'notice', 'notice_routed', 'approval_delivered']);
+export const PRUNABLE = new Set(['message', 'summary', 'approval', 'approval_result', 'permission_answer', 'usage', 'plan_usage', 'agent_busy', 'check_shadow', 'visual', 'notice', 'notice_routed', 'approval_delivered', 'git_event', 'git_would_wake']);
 
 const ts = e => Date.parse(e.ts) || 0;
 const monthOf = e => new Date(ts(e)).toISOString().slice(0, 7);

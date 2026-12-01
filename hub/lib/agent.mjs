@@ -132,6 +132,30 @@ export class Agent {
   }
   cwdFor(toolUseID) { return (toolUseID && this.toolCwds?.get(toolUseID)) || null; }
 
+  // The small piece of the tool-call record the git watch needs (git panel plan, Phase F in miniature): a Bash call that names git or
+  // gh is remembered by tool_use_id, and its result (the tool_result block in the next user frame) is handed to the hub with whether
+  // it was an error. A push or merge counts as the hub's own only from a result that was not an error, so a denied or failed one is
+  // never recorded. Sub-agents' calls count too. Nothing but the command text and the folder is kept, and only briefly.
+  pairGitCalls(m) {
+    const blocks = Array.isArray(m?.message?.content) ? m.message.content : [];
+    if (m?.type === 'assistant') {
+      for (const b of blocks) {
+        if (b?.type !== 'tool_use' || b.name !== 'Bash' || typeof b.input?.command !== 'string' || !/\b(git|gh)\b/.test(b.input.command)) continue;
+        const uses = (this.gitCalls ||= new Map());
+        uses.set(b.id, { command: b.input.command });
+        if (uses.size > 64) uses.delete(uses.keys().next().value);
+      }
+    } else if (m?.type === 'user' && this.gitCalls?.size) {
+      for (const b of blocks) {
+        if (b?.type !== 'tool_result' || !this.gitCalls.has(b.tool_use_id)) continue;
+        const use = this.gitCalls.get(b.tool_use_id);
+        this.gitCalls.delete(b.tool_use_id);
+        try { this.hub.onToolResult?.(this.project, this, { id: b.tool_use_id, command: use.command, cwd: this.cwdFor(b.tool_use_id), ok: !b.is_error }); }
+        catch { /* the record is a convenience: never stops the agent */ }
+      }
+    }
+  }
+
   // The Expedition module (plan 2b item 4): a gatherer's tool request arrives through its Lead's own permission callback,
   // so it carries the Lead's name and tag. The hook sees which subagent made the call (agent_id, agent_type; absent on the
   // Lead's own calls). Kept for the last 64 calls, by the SDK's tool call id. Changes no decision: it only lets the log say
@@ -376,6 +400,7 @@ export class Agent {
     // The Expedition watchdog (phase 3) counts every assistant message of an expedition agent, a gatherer's included
     // (the stream carries subagent frames with agent_id), once per message id.
     if (m.type === 'assistant' && this.expedition) this.hub.expeditionWatch?.onAssistant(this, m);
+    this.pairGitCalls(m);
     if (isNoOutputNudge(m)) {
       // The Conductor may end a turn with no text (a wake that needs nothing). Should Claude Code still ask it for
       // visible output, what it writes in reply stays out of its thread, and no summary is posted, until the result.
