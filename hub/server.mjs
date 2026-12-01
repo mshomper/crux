@@ -295,7 +295,7 @@ const routes = {
   // any change). The feed comes from here, not from the page's event stream.
   'GET /api/git': ({ project }) => hub.gitView(project),
   'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
-  'GET /api/git/log': ({ project, skip }) => hub.gitLog(project, skip),   // the next page of the graph (?skip=N)
+  'GET /api/git/log': ({ project, skip, key }) => hub.gitLog(project, skip, key),   // the next page of the graph (?skip=N)
   'GET /api/git/search': ({ project, q }) => hub.gitSearch(project, q),   // commits whose words, author or files match (?q=...)
   'GET /api/git/commit': ({ project, sha }) => hub.gitCommit(project, sha),   // the files one commit changed (a click on a commit in the panel)
   'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),

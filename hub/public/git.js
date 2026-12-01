@@ -223,7 +223,7 @@ export function mergeGraph(first = [], more = []) {
   for (const c of [...first, ...more]) if (!seen.has(c.sha)) { seen.add(c.sha); out.push(c); }
   return out;
 }
-export const PAGE = 100, SEARCH_MIN = 2, SEARCH_LEN = 80;
+export const PAGE = 100, SEARCH_MIN = 2, SEARCH_LEN = 80, SKIP_MAX = 20000;   // SKIP_MAX is the deepest page the server reads (lib/git-watch.mjs)
 export const moreHTML = (loading = false) => `<div class="gp-more"><button class="gp-btn" data-act="morelog"${loading ? ' disabled' : ''}>${loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>`;
 // The search box in the Branches head: matches commit titles, authors and file names over the whole history.
 export const searchHTML = query => `<div class="gp-search">${icon('search')}<input type="search" data-search maxlength="${SEARCH_LEN}" placeholder="Search titles, authors, files" aria-label="Search the history" autocomplete="off" spellcheck="false" value="${esc(query)}">${query ? `<button type="button" data-act="clear" aria-label="Clear the search" title="Clear the search">${icon('x')}</button>` : ''}</div>`;
@@ -278,13 +278,22 @@ export class GitPanel {
     root.addEventListener('input', e => { if (e.target.matches?.('[data-search]')) this.typed(e.target.value); });
   }
   // What belongs to one project's view: the extra pages of the graph, the branch filter, the search and what is open.
+  // The epoch and the search counter only ever count up, so a reply that left for one project can never be taken for another's.
   resetProject() {
-    this.extra = []; this.moreFlag = null; this.loadingMore = false; this.lane = null; this.query = ''; this.results = null; this.searchSeq = 0;
+    this.epoch = (this.epoch || 0) + 1; this.searchSeq = (this.searchSeq || 0) + 1;
+    this.extra = []; this.extraSig = null; this.moreFlag = null; this.loadingMore = false; this.lane = null; this.query = ''; this.results = null;
     this.timers?.clearTimeout?.(this.searchTimer); this.searchTimer = null;
     this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set();
   }
+  // Called wherever the panel is touched: when the project is not the one the panel holds, its view is reset at that moment.
+  sync() {
+    const name = this.name();
+    if (this.loadedFor === name) return false;
+    this.data = null; this.resetProject(); this.loadedFor = name; return true;
+  }
   // Typing: the box keeps what is typed; the search runs a moment after the last key; an empty box returns to the graph at once.
   typed(v) {
+    this.sync();
     this.query = String(v || '').slice(0, SEARCH_LEN);
     this.timers.clearTimeout(this.searchTimer); this.searchTimer = null;
     if (!this.query.trim()) { this.results = null; this.searchSeq++; return this.render(); }
@@ -292,27 +301,38 @@ export class GitPanel {
   }
   setQuery(v) { this.query = v; this.timers.clearTimeout(this.searchTimer); this.searchTimer = null; if (!v) { this.results = null; this.searchSeq++; } this.sel = null; this.render(); }
   async runSearch() {
-    const name = this.name(), q = this.query.trim(), seq = ++this.searchSeq;
+    this.sync();
+    const name = this.name(), ep = this.epoch, q = this.query.trim(), seq = ++this.searchSeq;
     if (q.length < SEARCH_MIN) { this.results = { error: `Type at least ${SEARCH_MIN} letters to search.` }; this.sel = null; return this.render(); }
     this.results = { loading: true }; this.sel = null; this.render();
     let res;
     try { res = await this.get(`/api/git/${encodeURIComponent(name)}/search?q=${encodeURIComponent(q)}`); }
     catch (e) { res = { error: e.message || 'The search did not work.' }; }
-    if (this.name() !== name || seq !== this.searchSeq) return;   // the project or the words changed meanwhile
+    this.sync();
+    if (this.epoch !== ep || seq !== this.searchSeq) return;   // the project or the words changed meanwhile
     this.results = res; this.render();
   }
-  graphRows() { return mergeGraph(this.data?.graph, this.extra); }
-  hasMore() { return this.moreFlag ?? ((this.data?.graph?.length || 0) >= PAGE); }
+  // The pages after the first are only good for the first page they were read against: the branches shown and where the first page ends
+  // (a new commit moves everything down, and a page read before it would leave a gap). Otherwise they are dropped and Show next 100 comes back.
+  sig() { const g = this.data?.graph || []; return `${this.data?.graphKey || ''}|${g.length ? g[g.length - 1].sha : ''}`; }
+  graphRows() {
+    if (this.extra.length && this.extraSig !== this.sig()) { this.extra = []; this.extraSig = null; this.moreFlag = null; }
+    return mergeGraph(this.data?.graph, this.extra);
+  }
+  hasMore() { return this.graphRows().length < SKIP_MAX && (this.moreFlag ?? ((this.data?.graph?.length || 0) >= PAGE)); }
   async loadMore() {
+    this.sync();
     if (this.loadingMore) return;
-    const name = this.name(), skip = this.graphRows().length;
+    const name = this.name(), ep = this.epoch, skip = this.graphRows().length, sig = this.sig(), key = this.data?.graphKey || '';
     this.loadingMore = true; this.render();
     try {
-      const r = await this.get(`/api/git/${encodeURIComponent(name)}/log?skip=${skip}`);
-      if (this.name() !== name) return;
-      this.extra = mergeGraph(this.extra, r.commits || []); this.moreFlag = !!r.more;
-    } catch (e) { if (this.name() === name) this.toast(e.message || 'Could not read more of the history.'); }
-    finally { if (this.name() === name) { this.loadingMore = false; this.render(); } }
+      const r = await this.get(`/api/git/${encodeURIComponent(name)}/log?skip=${skip}&key=${encodeURIComponent(key)}`);
+      this.sync();
+      if (this.epoch !== ep) return;
+      if (r.stale || this.sig() !== sig) { this.extra = []; this.extraSig = null; this.moreFlag = null; }   // the branches or the first page moved on: start over
+      else { this.extra = mergeGraph(this.extra, r.commits || []); this.extraSig = sig; this.moreFlag = !!r.more; }
+    } catch (e) { if (this.epoch === ep) this.toast(e.message || 'Could not read more of the history.'); }
+    finally { if (this.epoch === ep) { this.loadingMore = false; this.render(); } }
   }
   name() { return this.project()?.name || ''; }
   // The panel was opened or closed.
@@ -324,11 +344,13 @@ export class GitPanel {
   }
   async load({ refresh = false } = {}) {
     const name = this.name(); if (!name) return;
-    if (this.loadedFor !== name) { this.data = null; this.resetProject(); this.loadedFor = name; this.render(); }
+    if (this.sync()) this.render();
+    const ep = this.epoch;
     let data = null, error = null;
     try { data = refresh ? await this.post(`/api/git/${encodeURIComponent(name)}/refresh`, {}) : await this.get(`/api/git/${encodeURIComponent(name)}`); }
     catch (e) { error = e.message || 'Could not read the git state.'; }
-    if (this.name() !== name) return;   // the project changed while this was in flight: its reply is not for what is shown now
+    this.sync();
+    if (this.epoch !== ep) return;   // the project changed while this was in flight: its reply is not for what is shown now
     if (error) this.error = error; else { this.data = data; this.error = null; }
     this.render();
   }
@@ -343,6 +365,7 @@ export class GitPanel {
   }
   render() {
     const body = this.q('#git-body'); if (!body) return;
+    this.sync();
     const d = this.data;
     this.q('#git-project').textContent = this.name();
     if (!d) { body.innerHTML = `<p class="gp-none">${esc(this.error || 'Reading the git state…')}</p>`; this.q('#git-mainline').innerHTML = ''; return; }
@@ -393,14 +416,16 @@ export class GitPanel {
     if (act === 'morelog') return this.loadMore();
     if (act === 'clear') return this.setQuery('');
     if (act === 'commit' || act === 'hit') {
-      const sha = t.dataset.sha, name = this.name();
+      this.sync();
+      const sha = t.dataset.sha, name = this.name(), ep = this.epoch;
       this.sel = this.sel === sha ? null : sha;
       this.render();
       if (this.sel && !this.files.has(sha)) {
         let got;
         try { got = await this.get(`/api/git/${encodeURIComponent(name)}/commit/${sha}`); }
         catch (err) { got = { error: err.message || 'Could not read the files.' }; }
-        if (this.name() !== name) return;
+        this.sync();
+        if (this.epoch !== ep) return;
         this.files.set(sha, got);
         if (this.sel === sha) this.render();
       }
