@@ -1,14 +1,15 @@
 // take_stills (decision 87 A): address refusal, shot checks and caps, the steps, cleanup, and the tool itself. Edge is faked: no browser runs here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, existsSync, rmSync, readdirSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
 import { Agent } from '../lib/agent.mjs';
 import { Hub } from '../lib/hub.mjs';
 import { Memory } from '../lib/memory.mjs';
 import { cruxTools, cruxToolNames } from '../lib/tools.mjs';
-import { checkUrl, checkShots, runShots, takeStills, findEdge, launchEdge, exprs, MAX_SHOTS, TOTAL_MS, VIEWS } from '../lib/stills.mjs';
+import { checkUrl, checkShots, runShots, takeStills, findEdge, launchEdge, guardRequest, retryContext, sweepStills, exprs, MAX_SHOTS, TOTAL_MS, VIEWS } from '../lib/stills.mjs';
 
 Agent.prototype.start = function () { this.inbox = { items: [], push(x) { this.items.push(x); } }; this.q = { stub: true }; };
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -85,7 +86,7 @@ test('a step that finds nothing, a wait that never ends, or a page that wanders 
 test('the browser is closed after every call: on success, on a refused step and on the time limit; nothing is launched for a refused address or too many shots', async () => {
   const ok = fakeBrowser();
   const out = await takeStills({ url: 'http://localhost:4802/', shots: [desktop()], launch: async () => ok });
-  assert.equal(out.length, 1); assert.equal(ok.closed, 1);
+  assert.deepEqual([out.shots.length, out.note], [1, null]); assert.equal(ok.closed, 1);
   const bad = fakeBrowser(fakePage({ found: false }));
   await assert.rejects(() => takeStills({ url: 'http://localhost:4802/', shots: [desktop([{ do: 'click', selector: '#x' }])], launch: async () => bad }), /nothing on the page matches/);
   assert.equal(bad.closed, 1);
@@ -94,11 +95,16 @@ test('the browser is closed after every call: on success, on a refused step and 
   await assert.rejects(() => takeStills({ url: 'http://localhost:4747/', shots: [desktop()], launch }), /live hub/);
   await assert.rejects(() => takeStills({ url: 'http://localhost:4802/', shots: Array.from({ length: 9 }, () => desktop()), launch }), /At most 8/);
   assert.equal(launched, 0);
-  // the 60 s limit (here 80 ms): a page that never loads
+  // the 60 s limit (here 80 ms): a page that never loads, with nothing taken yet, is an error
   const slow = fakeBrowser(fakePage({ onGoto: () => sleep(2000) }));
   const t0 = Date.now();
   await assert.rejects(() => takeStills({ url: 'http://localhost:4802/', shots: [desktop()], launch: async () => slow, ms: 80 }), /took longer than 0\.08 s/);
   assert.ok(Date.now() - t0 < 4500); assert.equal(slow.closed, 1);
+  // the limit after some pictures: those come back, with the reason
+  let loads = 0;
+  const half = fakeBrowser(fakePage({ onGoto: () => (++loads === 2 ? sleep(2000) : undefined) }));
+  const part = await takeStills({ url: 'http://localhost:4802/', shots: [desktop(), desktop(), desktop()], launch: async () => half, ms: 700 });
+  assert.equal(part.shots.length, 1); assert.match(part.note, /took longer than 0\.7 s/); assert.equal(half.closed, 1);
   // a browser that only finishes starting after the limit is closed too, not left running
   const late = fakeBrowser();
   await assert.rejects(() => takeStills({ url: 'http://localhost:4802/', shots: [desktop()], launch: async () => { await sleep(200); return late; }, ms: 50 }), /took longer/);
@@ -110,9 +116,70 @@ test('Edge: found by path (or CRUX_EDGE); a PC without it gets a plain reason an
   assert.equal(findEdge({}, f => /Program Files \(x86\)/.test(f)), 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe');
   assert.equal(findEdge({ CRUX_EDGE: 'D:/edge.exe' }, f => f === 'D:/edge.exe'), 'D:/edge.exe');
   assert.equal(findEdge({}, () => false), null);
+  const folder = makeTmp('crux-edge-folder-');
+  assert.notEqual(findEdge({ CRUX_EDGE: folder }), folder, 'a folder is not Edge');
+  assert.notEqual(findEdge({ CRUX_EDGE: join(folder, 'missing.exe') }), join(folder, 'missing.exe'));
   let spawned = 0;
   await assert.rejects(() => launchEdge({ find: () => null, spawnFn: () => { spawned++; } }), /Microsoft Edge was not found/);
   assert.equal(spawned, 0);
+});
+
+test('an Edge that cannot start rejects with a plain reason instead of an unhandled error; its folder is removed, or left and logged', async () => {
+  const seen = [];
+  const failing = (code = 'ENOENT') => (exe, args, opts) => { const ee = new EventEmitter(); seen.push({ exe, args, opts }); setImmediate(() => ee.emit('error', Object.assign(new Error(`spawn ${exe} ${code}`), { code }))); return ee; };
+  await assert.rejects(() => launchEdge({ find: () => 'C:/edge.exe', spawnFn: failing() }), /^Error: Microsoft Edge could not be started \(ENOENT\)\.$/);
+  const args = seen[0].args;
+  assert.ok(args.includes('--headless=new') && args.includes('--remote-debugging-port=0'));
+  for (const flag of ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-pings']) assert.ok(args.includes(flag), flag);
+  const profile = args.find(a => a.startsWith('--user-data-dir=')).slice('--user-data-dir='.length);
+  assert.equal(seen[0].opts.stdio, 'ignore'); assert.ok(!existsSync(profile), 'the profile folder is gone after a failed start');
+  // Edge that closes by itself
+  await assert.rejects(() => launchEdge({ find: () => 'C:/edge.exe', spawnFn: () => { const ee = new EventEmitter(); setImmediate(() => ee.emit('exit', 1)); return ee; } }), /closed by itself/);
+  // a folder that cannot be deleted does not change the answer: the reason is the start failure, and the folder is logged
+  const logged = [], keep = console.error; console.error = (...a) => logged.push(a.join(' '));
+  try { await assert.rejects(() => launchEdge({ find: () => 'C:/edge.exe', spawnFn: failing('EACCES'), remove: () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); } }), /could not be started \(EACCES\)/); }
+  finally { console.error = keep; }
+  assert.equal(logged.length, 1); assert.match(logged[0], /could not delete .*crux-stills-.*EBUSY.*next hub start/);
+  const left = logged[0].match(/could not delete (.*?) \(/)[1]; assert.ok(existsSync(left)); rmSync(left, { recursive: true, force: true });
+});
+
+test('Edge is never asked for a page that is not allowed: the live hub, this hub and the internet fail before a byte is sent', async () => {
+  const sent = [];
+  const send = async (method, params) => { sent.push([method, params]); };
+  const ask = (url, blocked) => guardRequest(send, { requestId: `r${sent.length}`, request: { url } }, blocked);
+  await ask('http://localhost:4802/app');
+  await ask('http://127.0.0.1:3000/');
+  await ask('about:blank');
+  await ask('http://localhost:4747/');
+  await ask('http://127.0.0.1:4748/x');
+  await ask('http://localhost:4802/', [4802]);
+  await ask('https://example.com/');
+  await ask('http://example.com/');
+  await ask('http://localhost.evil.com:3000/');
+  await ask('file:///C:/Users/x/secret.txt');
+  await ask(undefined);
+  assert.deepEqual(sent.map(s => s[0]), ['Fetch.continueRequest', 'Fetch.continueRequest', 'Fetch.continueRequest', ...Array(8).fill('Fetch.failRequest')]);
+  assert.ok(sent.slice(3).every(s => s[1].errorReason === 'BlockedByClient')); assert.equal(sent[0][1].requestId, 'r0');
+  assert.throws(() => checkUrl('http://localhost:4802/', [4802]), /hub that is taking these stills/);
+  assert.ok(checkUrl('http://localhost:4803/', [4802]));
+  await assert.rejects(() => runShots(fakePage({ here: 'http://localhost:4802/' }), 'http://localhost:4803/', checkShots([{ width: 'desktop' }]), undefined, [], [4802]), /taking these stills/, 'the backstop knows the hub\'s own port too');
+});
+
+test('a step that fails because the page lost its execution context is tried once more; other errors are not', async () => {
+  let n = 0;
+  assert.equal(await retryContext(async () => { if (++n === 1) throw new Error('Cannot find default execution context'); return 'ok'; }), 'ok'); assert.equal(n, 2);
+  n = 0; await assert.rejects(() => retryContext(async () => { n++; throw new Error('Execution context was destroyed'); }), /Execution context/); assert.equal(n, 2, 'only once more');
+  n = 0; await assert.rejects(() => retryContext(async () => { n++; throw new Error('The page raised an error while doing a step.'); }), /raised an error/); assert.equal(n, 1);
+});
+
+test('stale profile folders from an earlier run are swept at hub start: only crux-stills-* ones, only old ones', () => {
+  const tmp = makeTmp('crux-sweep-');
+  for (const n of ['crux-stills-old', 'crux-stills-new', 'other-old']) mkdirSync(join(tmp, n));
+  const old = new Date(Date.now() - 2 * 3600e3);
+  for (const n of ['crux-stills-old', 'other-old']) utimesSync(join(tmp, n), old, old);
+  assert.equal(sweepStills({ tmp }), 1);
+  assert.deepEqual(readdirSync(tmp).sort(), ['crux-stills-new', 'other-old']);
+  assert.equal(sweepStills({ tmp: join(tmp, 'nope') }), 0);
 });
 
 // ---------- the hub and the tool ----------
@@ -128,13 +195,15 @@ function setup() {
 test('the stills are posted like post_visual pictures, their ids come back ending in .png, and each call is logged', async () => {
   const { hub, p, agent } = setup();
   const seen = [];
-  hub.stillsRunner = async a => { seen.push(a); return [{ png: PNG, name: 'Git panel, desktop' }, { png: Buffer.concat([PNG, Buffer.from([0])]), name: 'Phone' }]; };
-  const ids = await hub.takeStills(p, agent, { url: 'http://localhost:4802/', shots: [desktop(), { width: 'phone' }] });
+  hub.ownPorts = [4802]; hub.stillsRunner = async a => { seen.push(a); return { shots: [{ png: PNG, name: 'Git panel, desktop' }, { png: Buffer.concat([PNG, Buffer.from([0])]), name: 'Phone' }], note: 'Stopped by the limit.' }; };
+  const { ids, note } = await hub.takeStills(p, agent, { url: 'http://localhost:4803/', shots: [desktop(), { width: 'phone' }] });
+  assert.equal(note, 'Stopped by the limit.'); assert.deepEqual(seen[0].blocked, [4802], 'the hub\'s own ports are passed on');
+  assert.equal(p.log.ofType('stills_call').at(-1).note, 'Stopped by the limit.');
   assert.equal(ids.length, 2); assert.ok(ids.every(i => /^[0-9a-f]{32}\.png$/.test(i) && p.attachments.has(i)));
   const vis = p.log.ofType('visual');
   assert.deepEqual(vis.map(v => [v.visual, v.kind, v.caption, v.from]), [[ids[0], 'image', 'Git panel, desktop', agent.name], [ids[1], 'image', 'Phone', agent.name]]);
   const call = p.log.ofType('stills_call').at(-1);
-  assert.deepEqual([call.ok, call.url, call.shots, call.ids, call.from], [true, 'http://localhost:4802/', 2, ids, agent.name]); assert.equal(typeof call.ms, 'number');
+  assert.deepEqual([call.ok, call.url, call.shots, call.ids, call.from], [true, 'http://localhost:4803/', 2, ids, agent.name]); assert.equal(typeof call.ms, 'number');
   hub.stillsRunner = async () => { throw new Error('Port 4747 is the live hub.'); };
   await assert.rejects(() => hub.takeStills(p, agent, { url: 'http://localhost:4747/', shots: [desktop()] }), /live hub/);
   const refused = p.log.ofType('stills_call').at(-1);
@@ -150,8 +219,10 @@ test('take_stills is in every agent\'s tool list, and the tool answers a refusal
   const text = r => r.content[0].text;
   assert.match(text(await tool.handler({ url: 'http://localhost:4748/', shots: [desktop()] }, {})), /^No stills taken: Port 4748 is the live hub/);
   assert.match(text(await tool.handler({ url: 'https://example.com/', shots: [desktop()] }, {})), /^No stills taken: Stills are taken only of pages at http/);
-  hub.stillsRunner = async () => [{ png: PNG, name: 'x' }];
+  hub.stillsRunner = async () => ({ shots: [{ png: PNG, name: 'x' }], note: null });
   const r = text(await tool.handler({ url: 'http://localhost:4802/', shots: [desktop()] }, {}));
   assert.match(r, /^Posted 1 still: [0-9a-f]{32}\.png\. List them under visuals in post_summary\.$/);
+  hub.stillsRunner = async () => ({ shots: [{ png: PNG, name: 'x' }], note: 'Taking the stills took longer than 60 s, so it was stopped.' });
+  assert.match(text(await tool.handler({ url: 'http://localhost:4802/', shots: [desktop()] }, {})), /\.png\. Stopped early: Taking the stills took longer than 60 s/);
   assert.equal(tool.inputSchema.safeParse({ url: 'http://localhost:4802/', shots: Array.from({ length: 9 }, () => desktop()) }).success, false, 'the tool takes at most 8 shots');
 });

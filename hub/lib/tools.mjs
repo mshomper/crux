@@ -76,7 +76,10 @@ export function cruxTools(hub, project, agent) {
     tool('take_stills', t('Take pictures of a page running on this PC (your app, for crux a --no-agents test hub started from your worktree) and post them to {{who}}, like post_visual. url must be http://127.0.0.1 or http://localhost on a port other than 4747 and 4748. Up to 8 shots and 60 seconds a call; each shot is desktop (1280 px) or phone (390 px), with an optional light or dark scheme and steps (click, type, wait, scroll). Returns one id per picture to list under visuals in post_summary. Do not write browser scripts.'),
       { url: z.string().max(300), shots: z.array(shotSchema).min(1).max(MAX_SHOTS) },
       async ({ url, shots }) => {
-        try { const ids = await hub.takeStills(project, agent, { url, shots }); return out(`Posted ${ids.length} still${ids.length === 1 ? '' : 's'}: ${ids.join(', ')}. List them under visuals in post_summary.`); }
+        try {
+          const { ids, note } = await hub.takeStills(project, agent, { url, shots });
+          return out(`Posted ${ids.length} still${ids.length === 1 ? '' : 's'}: ${ids.join(', ')}.${note ? ` Stopped early: ${note}` : ''} List them under visuals in post_summary.`);
+        }
         catch (e) { return out(`No stills taken: ${e.message}`); }
       }),
 

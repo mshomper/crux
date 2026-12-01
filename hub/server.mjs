@@ -16,6 +16,7 @@ import { damage, damageNote } from './lib/safe-json.mjs';
 import { diffPage } from './lib/git-diff-page.mjs';
 import { MODELS, EFFORTS } from './lib/agent-types.mjs';
 import { HubSettings, projectKey } from './lib/settings.mjs';
+import { sweepStills } from './lib/stills.mjs';
 import { launchSpec, saveLaunch, startDetached, logFile, testHubWithoutAgents, testHubFolderError, testPairError, pageBuild, inTemp, dataDir, isolateNonLiveData } from './lib/relaunch.mjs';
 import { isBundled, Secrets, KEY_SHAPE, keyEnd, checkKey, checkFolders, saveProjects, saveDollarCap, readHubConfig, pickFolder } from './lib/setup.mjs';
 import { Account, openSignInWindow, watchSignIn, NO_PROTECT } from './lib/account.mjs';
@@ -92,6 +93,8 @@ const settings = new HubSettings({ initial: { ...hubCfg, retireAt } });
 // Decision 55: the Conductor keeps its log and handoffs in the hub's own state folder, next to settings.json.
 // A test hub reads no git unless CRUX_HUB_WATCH_GIT=1 (screenshots of the Git panel on a throwaway repo; read-only git and gh).
 const hub = new Hub({ projects, defaults: hubCfg.defaults, settings, noAgents, ...(noAgents && process.env.CRUX_HUB_WATCH_GIT === '1' ? { watchGit: true } : {}), conductorDir: join(dataDir(), 'conductor') });
+hub.ownPorts = [port, remotePort].filter(Boolean);   // stills are never taken of this hub itself (take_stills)
+sweepStills();                                       // profile folders an earlier call left behind
 // The saved key (Account card) is used by the hub in memory and reaches agents through apiKeyHelper, never the environment.
 // What the Account card is told: the account's own view, plus a problem line when Claude Code said it is not using the helper.
 const accountView = () => { const v = account.view(); return !v.problem && hub.keyProblem ? { ...v, problem: hub.keyProblem } : v; };

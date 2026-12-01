@@ -1220,16 +1220,20 @@ export class Hub {
 
   // take_stills (decision 87 A): pictures of a page on this PC, posted like post_visual PNGs. Returns the ids ("<id>.png", as a summary's
   // visuals want them). The call is logged as one stills_call line, with the plain reason when it was refused or failed.
+  // A call stopped by the time limit still posts the shots it took; the reason comes back as note.
   async takeStills(p, agent, { url, shots }) {
     const at = Date.now(), ids = [];
-    let error = null;
+    let error = null, note = null;
     try {
-      for (const s of await this.stillsRunner({ url, shots })) ids.push(this.postImage(p, agent, s.png, s.name));
-      return ids;
+      const r = await this.stillsRunner({ url, shots, blocked: this.ownPorts });
+      note = r.note || null;
+      for (const s of r.shots) ids.push(this.postImage(p, agent, s.png, s.name));
+      return { ids, note };
     } catch (e) { error = String(e.message || e).slice(0, 300); throw e; }
-    finally { p.log.append('stills_call', { thread: agent.thread, from: agent.name, url: String(url).slice(0, 200), shots: Array.isArray(shots) ? shots.length : 0, ids, ok: !error, ...(error ? { error } : {}), ms: Date.now() - at }); }
+    finally { p.log.append('stills_call', { thread: agent.thread, from: agent.name, url: String(url).slice(0, 200), shots: Array.isArray(shots) ? shots.length : 0, ids, ok: !error, ...(error ? { error } : {}), ...(note ? { note } : {}), ms: Date.now() - at }); }
   }
   stillsRunner = takeStills;   // tests put a fake browser here
+  ownPorts = [];               // this hub's own ports (server.mjs sets them): stills are never taken of them
 
   // ---------- outside models (decision 80): the per-project switch, kept in hub settings only ----------
   outsideMode(p) { return this.settings.outsideMode?.(p.dir) || 'off'; }
