@@ -1,0 +1,121 @@
+/* The Git panel (git.js), Phase D. Built from public/lab/git-panel-lab.html; the frame is the Board's (.board) and the head is its own.
+   House rules: nothing scrolls sideways (subjects ellipsize, file paths are cut from the left), drawn icons only, motion under 300 ms and
+   none under Reduce Motion, 44 px hit areas, the list fades at its scroll edges. CI failed is amber, never red; red is "your call". */
+.git-panel{--you:#e7eaf0;--cut:12px}
+/* A little wider than the Board: a commit's subject needs the room (the panel is full screen on a phone and an overlay under 1100 px). */
+@media (min-width:1101px){.app.with-side:has(#git:not([hidden])){grid-template-columns:var(--side-w,268px) minmax(0,1fr) 440px}}
+.git-panel .board-head h2{display:flex;align-items:baseline;gap:8px}
+.git-panel .board-head #git-project{color:var(--faint);font:11px var(--mono)}
+.git-panel .board-head .board-total{flex:1}
+.git-panel .spin .icon{animation:gp-spin .6s ease}
+@keyframes gp-spin{to{transform:rotate(360deg)}}
+
+.gp-mainline{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap;font-size:13px;min-height:44px}
+.gp-mainline:empty{display:none}
+.gp-branch{display:inline-flex;align-items:center;gap:6px;font:600 12.5px var(--mono);color:var(--hud-ice)}
+.gp-branch .icon{width:15px;height:15px}
+.gp-checked{margin-left:auto;color:var(--faint);font:11px var(--mono)}
+.gp-chip{display:inline-flex;align-items:center;padding:0 7px;min-height:20px;border-radius:3px;border:1px solid var(--line2);color:var(--muted);font:600 11px/1 var(--mono);letter-spacing:.03em;white-space:nowrap}
+.gp-chip.good{color:var(--good);border-color:rgba(95,211,174,.4);background:var(--good-bg)}
+.gp-chip.warn{color:var(--warn);border-color:rgba(243,185,85,.45);background:var(--warn-bg)}
+.gp-chip.work{color:var(--hud-cyan);border-color:rgba(111,227,255,.4);background:rgba(111,227,255,.08)}
+.gp-chip.bad{color:var(--bad);border-color:rgba(242,114,122,.5);background:var(--bad-bg)}
+
+.gp-body{flex:1;min-height:0;overflow:auto;overflow-x:hidden;overscroll-behavior:contain;padding:4px 0 24px;scrollbar-width:thin;scrollbar-color:rgba(111,227,255,.28) transparent;
+  mask-image:linear-gradient(transparent,#000 14px,#000 calc(100% - 20px),transparent)}
+.gp-none{margin:14px 16px;color:var(--faint);font-size:12.5px;line-height:1.5}
+.gp-note{display:flex;gap:8px;align-items:flex-start;margin:8px 14px;padding:8px 10px;border:1px solid rgba(243,185,85,.4);background:var(--warn-bg);border-radius:2px;font-size:12.5px;line-height:1.45}
+.gp-note .icon{flex:none;width:15px;height:15px;margin-top:1px;color:var(--warn)}
+.gp-mono{font-family:var(--mono)}
+
+.gp-sec{border-bottom:1px solid var(--line)}
+.gp-sec-head{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 14px;background:none;border:0;cursor:pointer;text-align:left;color:inherit}
+.gp-sec-head .lbl{font:600 10.5px/1 var(--mono);letter-spacing:.2em;color:var(--hud-label);text-transform:uppercase;white-space:nowrap}
+.gp-sec-head .sum{color:var(--faint);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.gp-sec-head .chev{margin-left:auto;flex:none;color:var(--hud-dim);transition:transform .2s ease}
+.gp-sec.closed .chev{transform:rotate(-90deg)}
+.gp-sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s ease}
+.gp-sec.closed .gp-sec-body{grid-template-rows:0fr}
+.gp-sec-body>div{overflow:hidden;min-width:0}
+.gp-inner{padding:0 10px 12px}
+.gp-rule{margin:2px 4px 10px;color:var(--faint);font-size:11.5px;line-height:1.45}
+
+/* pull requests */
+.gp-pr{border:1px solid var(--line2);border-radius:2px;margin:0 0 8px;background:rgba(255,255,255,.015);position:relative}
+.gp-pr.you{border-color:rgba(242,114,122,.45);background:var(--hud-plate-red)}
+.gp-pr.you::before{content:"";position:absolute;inset:-1px;pointer-events:none;--k:rgba(242,114,122,.9);
+  background:linear-gradient(var(--k),var(--k)) 0 0/12px 1.5px,linear-gradient(var(--k),var(--k)) 0 0/1.5px 12px,linear-gradient(var(--k),var(--k)) 100% 100%/12px 1.5px,linear-gradient(var(--k),var(--k)) 100% 100%/1.5px 12px;background-repeat:no-repeat}
+.gp-pr-top{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;padding:10px 11px;background:none;border:0;cursor:pointer;text-align:left;min-height:52px;color:inherit}
+.gp-pr-num{font:600 12px var(--mono);color:var(--muted)}
+.gp-pr-title{min-width:0}
+.gp-pr-title b{display:block;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gp-pr-title small{display:flex;gap:6px;align-items:center;color:var(--faint);font-size:11.5px;white-space:nowrap;overflow:hidden}
+.gp-pr-detail{display:grid;grid-template-rows:0fr;transition:grid-template-rows .22s ease}
+.gp-pr.open .gp-pr-detail{grid-template-rows:1fr}
+.gp-pr-detail>div{overflow:hidden}
+.gp-pad{padding:0 11px 11px}
+.gp-checks{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:3px}
+.gp-checks li{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gp-ready{font-size:12.5px;color:var(--muted);margin:0 0 8px;line-height:1.45}
+.gp-acts{display:flex;gap:8px;flex-wrap:wrap}
+.gp-btn{display:inline-flex;align-items:center;gap:7px;min-height:44px;padding:0 13px;border-radius:3px;border:1px solid var(--line2);background:none;cursor:pointer;font-size:13.5px;color:var(--text);text-decoration:none;transition:background .15s ease,transform .12s ease}
+@media (pointer:fine){.gp-btn{min-height:36px}}
+.gp-btn:hover{background:rgba(255,255,255,.05)}
+.gp-btn:active{transform:scale(.97)}
+.gp-btn.go{border-color:var(--hud-edge2,rgba(111,227,255,.4));color:var(--hud-ice);background:rgba(111,227,255,.08)}
+.gp-btn .gp-ext{width:13px;height:13px;color:var(--hud-dim)}
+.git-panel .gp-ok{color:var(--good)}.git-panel .gp-fail{color:var(--warn)}.git-panel .gp-run{color:var(--hud-cyan)}
+.git-panel .icon{flex:none}
+
+/* the graph */
+.gp-legend{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0 4px 8px;font:11px var(--mono);color:var(--muted)}
+.gp-legend span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.gp-legend i{width:14px;height:2.5px;border-radius:2px;background:var(--c);flex:none}
+.gp-seg{position:relative}
+.gp-lanes{position:absolute;left:0;top:0;pointer-events:none}
+.gp-crow{display:grid;grid-template-columns:var(--gw) minmax(0,1fr) auto 46px;align-items:center;gap:8px;height:32px;padding-right:4px;cursor:pointer;border-radius:2px;transition:background .12s ease;position:relative}
+.gp-crow:hover{background:rgba(111,227,255,.05)}
+.gp-crow.sel{background:rgba(111,227,255,.1);box-shadow:inset 2px 0 0 var(--hud-cyan)}
+.gp-crow>.gp-subj{grid-column:2}
+.gp-subj{min-width:0;display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;overflow:hidden}
+.gp-subj .gp-s{overflow:hidden;text-overflow:ellipsis}
+.gp-subj.merge .gp-s{color:var(--muted)}
+.gp-bchip{flex:0 1 auto;max-width:68px;min-width:0;overflow:hidden;text-overflow:ellipsis;font:600 10px/16px var(--mono);letter-spacing:.04em;padding:0 5px;border-radius:3px;color:var(--c);border:1px solid color-mix(in srgb,var(--c) 45%,transparent);background:color-mix(in srgb,var(--c) 10%,transparent)}
+.gp-who{display:flex;gap:6px;align-items:center;min-width:0;max-width:92px}
+.gp-author{display:inline-flex;align-items:center;gap:5px;font:11px var(--mono);color:var(--c,var(--muted));white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.gp-author i{width:7px;height:7px;border-radius:2px;background:var(--c);display:inline-block;flex:none}
+.gp-author.you i{background:none;border:1.5px solid var(--you);border-radius:50%}
+.gp-time{font:11px var(--mono);color:var(--faint);text-align:right;white-space:nowrap}
+.gp-cgap{display:grid;grid-template-columns:var(--gw) minmax(0,1fr);gap:8px;animation:gp-drop .2s ease}
+.gp-gapsvg{min-height:100%}
+.gp-cdetail{margin:4px 4px 8px 0;border:1px solid var(--hud-edge,rgba(111,227,255,.22));background:var(--hud-plate);padding:10px 12px;position:relative;min-width:0;
+  clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%)}
+.gp-cdetail h4{margin:0 0 2px;font-size:13.5px;font-weight:600;overflow-wrap:anywhere}
+.gp-meta{color:var(--faint);font:11px var(--mono);margin-bottom:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.gp-files{list-style:none;margin:0 0 10px;padding:0;display:grid;gap:4px}
+.gp-files li{display:grid;grid-template-columns:minmax(0,1fr) auto 64px;gap:8px;align-items:center;font:12px var(--mono)}
+.gp-files .p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+.gp-files .n{color:var(--faint);font-size:11px;white-space:nowrap}
+.gp-bar{display:flex;height:6px;border-radius:2px;overflow:hidden;background:rgba(255,255,255,.06)}
+.gp-bar .a{background:var(--good)}.gp-bar .d{background:var(--bad);opacity:.8}
+@keyframes gp-drop{from{opacity:0;transform:translateY(-4px)}}
+
+/* worktrees */
+.gp-wt{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 6px;border-radius:2px;min-height:48px}
+.gp-wt+.gp-wt{border-top:1px solid var(--line)}
+.gp-nm b{display:block;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gp-nm small{display:block;color:var(--faint);font:11px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gp-nm .holds{color:var(--warn)}
+
+/* activity */
+.gp-ev{display:grid;grid-template-columns:20px minmax(0,1fr) 46px;gap:8px;align-items:start;padding:7px 4px;border-radius:2px}
+.gp-ev+.gp-ev{border-top:1px solid var(--line)}
+.gp-evi{margin-top:2px}
+.gp-tx{font-size:13px;min-width:0;overflow-wrap:anywhere}
+.gp-tx small{display:flex;gap:6px;align-items:center;color:var(--faint);font:11px var(--mono);margin-top:1px;flex-wrap:wrap}
+.gp-woke{display:inline-flex;align-items:center;gap:4px;color:var(--hud-cyan)}
+.gp-woke .icon{width:12px;height:12px}
+.gp-you{color:var(--you);font-weight:600}
+.gp-more{display:flex;justify-content:center;margin-top:6px}
+
+@media (prefers-reduced-motion:reduce){.git-panel *{animation:none!important;transition:none!important}}
