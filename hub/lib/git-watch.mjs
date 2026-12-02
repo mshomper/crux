@@ -521,7 +521,10 @@ export class GitWatch {
   }
 
   view() {
-    const feed = this.log.ofType('git_event').slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, count }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, ...(count ? { count } : {}) }));
+    // One push, one line: where an other-branch line covers a push (same branch, same tip), GitHub's generic push line and the
+    // ls-remote fallback's "Someone pushed" for it are left out of the feed (they stay in the log).
+    const all = this.log.ofType('git_event'), covered = new Set(all.filter(e => e.kind === 'other_push').map(e => `${e.ref}:${e.sha}`));
+    const feed = all.filter(e => !(e.kind === 'push' && covered.has(`${e.ref}:${e.sha}`))).slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, count }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, ...(count ? { count } : {}) }));
     // Merge-readiness per open PR, from the newest worker summary that names it (handoff-facts), and who owns each branch (the agent
     // whose push the hub saw): the page colours lanes and authors with it.
     const summaries = this.log.ofType('summary');

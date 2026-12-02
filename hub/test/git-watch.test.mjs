@@ -491,6 +491,27 @@ test('someone else\'s push to such a branch is one feed line, never a wake; the 
   assert.deepEqual(f.calls.filter(c => c.args.includes('--format=%an')).at(-1).args.slice(-1), [`refs/remotes/origin/main..${SHA(20)}`]);
 });
 
+test('one push, one line: GitHub\'s generic push line and the ls-remote "Someone pushed" line for a push the other-branch line covers are left out of the feed', async t => {
+  const SX = n => String(n).padEnd(40, '0');   // shas whose first seven characters differ
+  const refs = tip => REFS(...BASE_REFS, ['refs/remotes/origin/feat/offline-sync', SX(tip), 'Colleague One', 1799600000 + tip].join('\t'), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 1799400000));
+  const { w, f, log } = watch(t, { refs: refs(6), authors: ['Colleague One'], activity: [] });
+  await w.poll();
+  // a push to the listed branch (covered), an earlier push to it whose tip is not the line's, and one to another listed branch
+  f.world.refs = refs(16); f.world.activity = [push(11, 'feat/offline-sync', SX(16), 'colleague-gh'), push(12, 'feat/offline-sync', SX(15), 'colleague-gh'), push(13, 'chore/lint-pass', SX(99), 'ana-gh')];
+  await w.poll(); await w.poll();   // the second poll lets a held push be filed
+  const lines = () => w.view().feed.filter(e => e.ref === 'feat/offline-sync' || e.ref === 'chore/lint-pass').map(e => [e.kind, e.ref, e.sha]);
+  assert.deepEqual(lines().filter(l => l[1] === 'feat/offline-sync').sort(), [['other_push', 'feat/offline-sync', '1600000'], ['push', 'feat/offline-sync', '1500000']].sort(), 'only the push whose tip the line covers is dropped');
+  assert.ok(lines().some(l => l[0] === 'push' && l[1] === 'chore/lint-pass'), 'a push to another branch stays');
+  assert.ok(log.ofType('git_event').some(e => e.kind === 'push' && e.ref === 'feat/offline-sync' && e.sha === '1600000'), 'it is still in the log');
+  // the fallback without GitHub's activity list: the "Someone pushed" line for the same tip
+  const t2 = watch(t, { refs: refs(6), authors: ['Colleague One'], noActivity: true, remoteHeads: `${SX(6)}\trefs/heads/feat/offline-sync\n` });
+  await t2.w.poll();
+  t2.f.world.refs = refs(26); t2.f.world.remoteHeads = `${SX(26)}\trefs/heads/feat/offline-sync\n`;
+  await t2.w.poll(); await t2.w.poll();
+  assert.ok(t2.log.ofType('git_event').some(e => e.kind === 'push' && e.sha === '2600000'), 'the fallback did file its push line');
+  assert.deepEqual(t2.w.view().feed.filter(e => e.ref === 'feat/offline-sync').map(e => e.kind), ['other_push'], 'one push makes one line');
+});
+
 test('not Matt: his own pushes (GitHub login or git user), the hub agents\' and a force push whose old tip is gone are handled; mixed authors count only the others\'', async t => {
   const { w, f, log } = watch(t, { gitUser: 'Matt S', refs: REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 1799500000), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 1799400000)) });
   const others = () => log.ofType('git_event').filter(e => e.kind === 'other_push');
