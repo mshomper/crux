@@ -24,6 +24,7 @@ export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 1
 const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
 const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
 const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
+const OTHERS_MAX = 100;   // other branches listed
 const GRAPH_PAGE = 100, SEARCH_MAX = 100, SEARCH_LEN = 80, SKIP_MAX = 20000;   // commits per page of the graph; most search hits shown; longest search; deepest page
 const refsKey = refs => createHash('sha1').update(refs.join('\n')).digest('hex').slice(0, 12);   // names the set of branches the graph was read from
 const LOG_FORMAT ='%H%x00%P%x00%an%x00%at%x00%s%x00%D';
@@ -51,6 +52,23 @@ export function parseWorktrees(text) {
     out.push({ path, branch, detached: /^detached$/m.test(block) });
   }
   return out;
+}
+
+// The origin branches that are not drawn as lanes: refRows are for-each-ref lines split on tabs (refname, sha, committer, unix time);
+// shown is the set of branch names already on the page (main, docs/decisions, open-PR branches, worker lanes). Newest first, at most 100.
+// info (optional) gets .more: how many were left out by the cap.
+export function otherBranches(refRows, shown, info = {}) {
+  const all = refRows.filter(r => String(r[0]).startsWith('refs/remotes/origin/')).map(([ref, sha, who, at]) => ({ name: ref.slice('refs/remotes/origin/'.length), sha: String(sha || '').toLowerCase(), who, at }))
+    .filter(o => o.name !== 'HEAD' && plainBranch(o.name) && plainSha(o.sha) && !shown.has(o.name))
+    .map(o => ({ name: o.name, sha: o.sha, author: plainName(o.who) || 'someone', at: (Number(o.at) || 0) * 1000 }))
+    .sort((a, b) => b.at - a.at);
+  info.more = Math.max(0, all.length - OTHERS_MAX);
+  return all.slice(0, OTHERS_MAX);
+}
+// Every origin branch's tip (name -> sha), shown or not: what the other-branch watch compares the next poll with, so a branch that moves
+// into the list (its PR closed, a worktree removed, the cap) is not taken for a fresh push.
+export function originTips(refRows) {
+  return new Map(refRows.filter(r => String(r[0]).startsWith('refs/remotes/origin/') && plainSha(r[1])).map(r => [r[0].slice('refs/remotes/origin/'.length), String(r[1]).toLowerCase()]).filter(([n]) => n !== 'HEAD'));
 }
 
 // `git log --format=%H%x00%P%x00%an%x00%at%x00%s%x00%D` -> commits for the graph (the page draws the lanes).
@@ -296,14 +314,21 @@ export class GitWatch {
     if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
     if (prsRaw || closed.length || runs.length) reached = true;
     // 4. the graph
+    let others = null, tips = null;
     const graph = await tryStep('graph', async () => {
-      const known = new Set((await this.run('git', ['for-each-ref', '--format=%(refname)'], this.dir)).split(/\r?\n/).filter(Boolean));
+      // The one for-each-ref also tells the other branches on origin (no more git calls, no network): name, tip, last committer, time.
+      const refRows = (await this.run('git', ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(committername)%09%(committerdate:unix)'], this.dir)).split(/\r?\n/).filter(Boolean).map(l => l.split('\t'));
+      const known = new Set(refRows.map(r => r[0]));
+      const info = {};
+      others = otherBranches(refRows, new Set(['main', 'docs/decisions', ...prs.map(p => p.branch), ...worktrees.filter(w => w.mine && w.branch).map(w => w.branch), ...this.hubMade.branches()]), info);
+      st.othersMore = info.more; tips = originTips(refRows);
       const want = ['refs/remotes/origin/main', 'refs/remotes/origin/docs/decisions', ...prs.map(p => `refs/remotes/origin/${p.branch}`), ...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => `refs/heads/${w.branch}`)].filter(r => known.has(r));
       this.graphRefs = [...new Set(want)];
       st.graphKey = refsKey(this.graphRefs);
       if (!want.length) return [];
       return parseLog(await this.run('git', ['log', '--date-order', '-n', String(GRAPH_PAGE), `--format=${LOG_FORMAT}`, ...this.graphRefs], this.dir));
     }, []);
+    if (others) { st.others = others; await tryStep('other branches', () => this.watchOthers(others, tips, st, fetched)); }
     // 5. events
     const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
     const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
@@ -313,6 +338,29 @@ export class GitWatch {
     const complete = !down && good.has('closed PRs') && good.has('runs') && (good.has('activity') || good.has('ls-remote'));
     this.take(events, complete);
     return this.view();
+  }
+
+  // Other branches (R016): when someone other than you or a hub agent pushes new commits to one, one feed line, never a wake. The first
+  // poll after a start only seeds what each tip is. Fixed fields only (a plain name, a count, a short sha).
+  // tips: every origin branch's tip, listed or not. The first poll seeds only from a fetch that worked (not from refs that may be stale).
+  async watchOthers(others, tips, st, fetched = true) {
+    const prev = this.otherTips;
+    if (!prev && !fetched) return;
+    this.otherTips = tips;
+    if (!prev) return;
+    const owners = this.hubMade.owners(), mine = a => [st.gh?.login, st.gitUser].some(n => n && String(n).toLowerCase() === String(a).toLowerCase());
+    for (const o of others) {
+      const before = prev.get(o.name);
+      if (before === o.sha || owners[o.name]) continue;
+      let authors;
+      // The new commits: old tip to new, without main's own commits and without merge commits (someone merging main into their branch).
+      try { authors = String(await this.run('git', ['log', '-n', '50', '--no-merges', '--format=%an', before ? `${before}..${o.sha}` : `refs/remotes/origin/main..${o.sha}`, '--not', 'refs/remotes/origin/main'], this.dir)).split(/\r?\n/).filter(Boolean); }
+      catch { authors = [o.author]; }   // the old tip is gone (a force push): the tip's own author, one commit
+      const theirs = authors.map(a => plainName(a) || 'someone').filter(a => !mine(a));
+      const key = `o:${o.name}:${o.sha}`;
+      if (!theirs.length || this.log.ofType('git_event').some(e => e.key === key)) continue;
+      this.log.append('git_event', { key, kind: 'other_push', ref: o.name, pr: null, actor: theirs[0], hubMade: false, sha: short(o.sha), run: null, at: new Date(o.at || this.now()).toISOString(), count: theirs.length, woke: false, wouldWake: null });
+    }
   }
 
   // GitHub's activity list was not available: branches that appeared, moved or vanished since the last poll, from `git ls-remote`.
@@ -469,6 +517,16 @@ export class GitWatch {
     const commits = [...seen.values()].sort((a, b) => b.at - a.at).slice(0, SEARCH_MAX).map(({ sha, author, at, subject }) => ({ sha, author, at, subject }));
     return { q: text, commits, more: seen.size > SEARCH_MAX };
   }
+  // A page of one other branch's commits (newest first, 100 at a time). The name must be one of the listed other branches, so nothing
+  // else is ever handed to git as a ref. tip: where the branch stood when the page was read, so the page can tell it has moved.
+  async branchPage(name, skip) {
+    const n = Number(skip);
+    if (!Number.isInteger(n) || n < 0 || n > SKIP_MAX) throw new Error('That is not a place in the history.');
+    const row = (this.state.others || []).find(o => o.name === name);
+    if (!row) throw new Error('That branch is not in the list any more.');
+    const commits = parseLog(await this.run('git', ['log', '--date-order', '--skip', String(n), '-n', String(GRAPH_PAGE), `--format=${LOG_FORMAT}`, `refs/remotes/origin/${row.name}`], this.dir));
+    return { name: row.name, skip: n, tip: row.sha, commits: commits.map(({ sha, author, at, subject }) => ({ sha, author, at, subject })), more: commits.length >= GRAPH_PAGE };
+  }
   // The patch of one commit as plain text, for the sandboxed "Show diff" page (cut at 400 KB).
   async diffText(sha) {
     const s = plainSha(sha); if (!s) throw new Error('That is not a commit.');
@@ -477,7 +535,10 @@ export class GitWatch {
   }
 
   view() {
-    const feed = this.log.ofType('git_event').slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts }));
+    // One push, one line: where an other-branch line covers a push (same branch, same tip), GitHub's generic push line and the
+    // ls-remote fallback's "Someone pushed" for it are left out of the feed (they stay in the log).
+    const all = this.log.ofType('git_event'), covered = new Set(all.filter(e => e.kind === 'other_push').map(e => `${e.ref}:${e.sha}`));
+    const feed = all.filter(e => !(e.kind === 'push' && covered.has(`${e.ref}:${e.sha}`))).slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, count }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, ...(count ? { count } : {}) }));
     // Merge-readiness per open PR, from the newest worker summary that names it (handoff-facts), and who owns each branch (the agent
     // whose push the hub saw): the page colours lanes and authors with it.
     const summaries = this.log.ofType('summary');

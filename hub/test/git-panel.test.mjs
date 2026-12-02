@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTmp } from './helpers/tmp.mjs';
-import { mergeGraph, filterLane, searchHTML, moreHTML, hitsHTML, authorName, ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
+import { othersHTML, othersSummary, mergeGraph, filterLane, searchHTML, moreHTML, hitsHTML, authorName, ago, timeShort, normRef, mainLine, reachNote, prPlates, buildLanes, layoutGraph, prsHTML, prSummary, graphHTML, legendHTML, commitDetailHTML, activityLine, activityHTML, worktreeRows, worktreeSummary, worktreesHTML, GitPanel, WAKE_RULE, ROW } from '../public/git.js';
 import { diffPage } from '../lib/git-diff-page.mjs';
 import { Hub } from '../lib/hub.mjs';
 import { Memory } from '../lib/memory.mjs';
@@ -571,11 +571,72 @@ test('A to B to A: nothing started for A is shown after a trip through B; the co
   assert.equal(gp.query, ''); assert.equal(gp.loadedFor, 'c');
 });
 
+// ---------- other branches ----------
+const OTHERS = [{ name: 'chore/lint-pass', sha: SHA(7), author: 'Ana Test', at: NOW - 3600e3 }, { name: 'feat/offline-sync', sha: SHA(6), author: 'matt-gh', at: NOW - 3 * 86400e3 }, { name: 'feat/<b>x</b>', sha: SHA(5), author: '<i>Eve</i>', at: NOW - 60e3 }];
+
+test('other branches: a folded section with a count, rows of name, last pusher and time, escaped; nothing to list says so', async () => {
+  const { gp, p } = panel({ data: { ...STATE, others: OTHERS } });
+  await gp.load();
+  const html = p.els['git-body'].innerHTML;
+  assert.match(html, /gp-sec closed" data-sec="others"[^>]*><button class="gp-sec-head"[^>]*><span class="lbl">Other branches<\/span><span class="sum">3<\/span>/, 'folded by default, count on the fold');
+  assert.deepEqual([...html.matchAll(/data-act="obranch" data-name="([^"]*)"/g)].map(m => m[1]), ['chore/lint-pass', 'feat/offline-sync', 'feat/&lt;b&gt;x&lt;/b&gt;'], 'in the order the server sent them (newest first)');
+  assert.match(html, /<span class="gp-author"><i><\/i>Ana Test<\/span><span class="gp-time">60 min ago<\/span>/); assert.match(html, /gp-author you"><i><\/i>You<\/span><span class="gp-time">3 d ago/, 'Matt reads as You');
+  assert.doesNotMatch(html, /<b>x<\/b>|<i>Eve/);
+  assert.match(othersHTML({ others: [] }), /already shown above/); assert.equal(othersSummary({}), '0');
+  assert.equal(othersSummary({ others: OTHERS, othersMore: 30 }), '33', 'the count on the fold includes the ones the cap left out');
+  assert.match(othersHTML({ others: OTHERS, othersMore: 30 }), /<p class="gp-hits-note">30 more branches not listed \(the newest 3 are shown\)\.<\/p>$/);
+  assert.match(othersHTML({ others: OTHERS, othersMore: 1 }), /1 more branch not listed/); assert.doesNotMatch(othersHTML({ others: OTHERS, othersMore: 0 }), /not listed/);
+  await p.click('sec', {}, { sec: 'others' }); assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-sec closed" data-sec="others"/, 'unfolds on a tap');
+  const css = readFileSync(new URL('../public/git.css', import.meta.url), 'utf8');
+  assert.match(css, /\.gp-ob-top\{[^}]*grid-template-columns:auto minmax\(0,1fr\) minmax\(0,110px\) 64px/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-ob-top\{min-height:44px\}\}/); assert.doesNotMatch(css, /overflow-x:\s*(auto|scroll)/);
+});
+
+test('a tap on a row opens that branch\'s commits (100 at a time), a commit in it opens its files, a second tap closes; a new push to it reloads it', async () => {
+  const commits = n => Array.from({ length: n }, (_, i) => ({ sha: SHA(300 - i), author: 'Ana Test', at: NOW - i * 60e3, subject: `work ${i}` }));
+  let tip = SHA(7);
+  const { gp, p, calls } = panel({ data: { ...STATE, get others() { return [{ ...OTHERS[0], sha: tip }, OTHERS[1]]; } },
+    route: path => { const m = /\/branch\?name=([^&]+)&skip=(\d+)/.exec(path); return m ? { name: decodeURIComponent(m[1]), skip: Number(m[2]), tip, commits: Number(m[2]) ? commits(30).map(c => ({ ...c, sha: c.sha.replace(/^0{4}/, '1111') })) : commits(100), more: !Number(m[2]) } : undefined; } });
+  await gp.load();
+  await p.click('obranch', { name: 'chore/lint-pass' });
+  assert.deepEqual(calls.get.filter(c => /branch\?/.test(c)), ['/api/git/proj/branch?name=chore%2Flint-pass&skip=0']);
+  let html = p.els['git-body'].innerHTML;
+  assert.match(html, /gp-ob open/); assert.equal((html.match(/data-act="ohit"/g) || []).length, 100); assert.match(html, /data-act="obmore"[^>]*>Show next 100</);
+  await p.click('obmore');
+  assert.ok(calls.get.at(-1).endsWith('skip=100')); html = p.els['git-body'].innerHTML;
+  assert.equal((html.match(/data-act="ohit"/g) || []).length, 130); assert.doesNotMatch(html, /Show next 100/, 'a short page ends the list');
+  await p.click('ohit', { sha: SHA(300) });
+  assert.match(p.els['git-body'].innerHTML, /gp-hit sel/); assert.match(p.els['git-body'].innerHTML, /gp-cdetail/); assert.ok(calls.get.some(c => c.endsWith(`/commit/${SHA(300)}`)));
+  await p.click('ohit', { sha: SHA(300) }); assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-cdetail/);
+  tip = SHA(17); const reads = calls.get.filter(c => /branch\?/.test(c)).length;
+  await gp.load(); await new Promise(r => setTimeout(r, 5));
+  assert.equal(calls.get.filter(c => /branch\?/.test(c)).length, reads + 1, 'the branch moved: its first page is read again');
+  await p.click('obranch', { name: 'chore/lint-pass' });
+  assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-ob open/);
+  // a branch that is gone from the list closes by itself
+  await p.click('obranch', { name: 'feat/offline-sync' }); assert.match(p.els['git-body'].innerHTML, /gp-ob open/);
+  gp.data = { ...gp.data, others: [] }; gp.sync(); gp.obranch = 'feat/offline-sync';
+  await gp.load();
+});
+
+test('the feed line for someone else\'s push: who, how many commits, which branch; singular for one; escaped', () => {
+  const l = ev => activityLine(ev, { you: 'matt-gh', now: NOW });
+  const a = l({ kind: 'other_push', ref: 'feat/offline-sync', actor: 'Ana Test', count: 3, at: '2026-12-01T11:30:00' });
+  assert.deepEqual([a.who, a.wake, a.icon], ['Ana Test', false, 'push']); assert.equal(a.html, 'pushed 3 commits to <span class="gp-mono">feat/offline-sync</span>');
+  assert.match(l({ kind: 'other_push', ref: 'x', actor: 'Ana', count: 1 }).html, /^pushed 1 commit to /); assert.match(l({ kind: 'other_push', ref: 'x', actor: 'Ana' }).html, /^pushed 1 commit to /);
+  assert.match(l({ kind: 'other_push', ref: '<img src=x>', actor: 'A', count: 2 }).html, /&lt;img src=x&gt;/);
+  assert.equal(l({ kind: 'other_push', ref: 'x', actor: 'Ana', count: 2, wouldWake: null }).wake, false, 'no bolt: the server never marks it');
+});
+
+test('the server routes a page of an other branch', () => {
+  const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /'GET \/api\/git\/branch': \(\{ project, name, skip \}\) => hub\.gitBranch\(project, name, skip\)/);
+});
+
 test('the server routes the page and the search, and the page wires the box and the button', () => {
   const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(server, /'GET \/api\/git\/log': \(\{ project, skip, key \}\) => hub\.gitLog\(project, skip, key\)/);
   assert.match(server, /'GET \/api\/git\/search': \(\{ project, q \}\) => hub\.gitSearch\(project, q\)/);
-  assert.match(server, /\(\?!refresh\$\|commit\$\|log\$\|search\$\)/);
+  assert.match(server, /\(\?!refresh\$\|commit\$\|log\$\|search\$\|branch\$\)/);
   const css = readFileSync(new URL('../public/git.css', import.meta.url), 'utf8');
   assert.match(css, /\.gp-search input\{/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-hit\{min-height:44px\}\}/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-legend button\{min-height:44px/);
   assert.doesNotMatch(css, /overflow-x:\s*(auto|scroll)/);

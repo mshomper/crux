@@ -299,6 +299,7 @@ const routes = {
   'GET /api/git': ({ project }) => hub.gitView(project),
   'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
   'GET /api/git/log': ({ project, skip, key }) => hub.gitLog(project, skip, key),   // the next page of the graph (?skip=N)
+  'GET /api/git/branch': ({ project, name, skip }) => hub.gitBranch(project, name, skip),   // a page of one other branch's commits (?name=...&skip=N)
   'GET /api/git/search': ({ project, q }) => hub.gitSearch(project, q),   // commits whose words, author or files match (?q=...)
   'GET /api/git/commit': ({ project, sha }) => hub.gitCommit(project, sha),   // the files one commit changed (a click on a commit in the panel)
   'GET /api/state': (_, { local }) => ({ stream: { boot: BOOT, seq: streamSeq }, voice:{ ...voice.view(), canSetup: local }, projects: hub.state(), conductor: hub.conductor?.view() || null, retireAt: hub.retireAt, models: MODELS, efforts: EFFORTS, settings: hub.settings.all(), outsideInfo: hub.offload?.info?.() || null, boot: BOOT, testHub: hub.noAgents, version: VERSION, build: BUILD, resumed: hub.resumed, usage: hub.usage.view(), account: accountView(), profile: hub.profileView(), bootAt: hub.bootAt, damaged: damage.list().map(({ name, copy, reason }) => ({ name, copy, reason })), setup: { needed: setupState(false).needed } }),
@@ -663,7 +664,7 @@ async function handle(req, res) {
     }
     // The git panel's own paths (GET /api/git/<project>, POST /api/git/<project>/refresh) name the project in the path.
         // (The bare POST /api/git/refresh also works, with the project in the body.)
-    const gitPath = /^\/api\/git\/(?!refresh$|commit$|log$|search$)([^/]+)(\/refresh|\/log|\/search|\/commit\/([0-9a-f]{7,40}))?$/.exec(url.pathname);
+    const gitPath = /^\/api\/git\/(?!refresh$|commit$|log$|search$|branch$)([^/]+)(\/refresh|\/log|\/search|\/branch|\/commit\/([0-9a-f]{7,40}))?$/.exec(url.pathname);
     const key = `${req.method} ${gitPath ? (gitPath[3] ? '/api/git/commit' : gitPath[2] ? `/api/git/${gitPath[2].slice(1)}` : '/api/git') : url.pathname}`;
     const route = routes[key];
     if (route) {

@@ -324,6 +324,7 @@ export class Hub {
   gitCommit(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.commitFiles(sha); }
   // The next page of the graph, and a search over the whole history (the Git panel's "Show next 100" and its search box).
   gitLog(name, skip, key) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.graphPage(skip, key ? String(key) : null); }
+  gitBranch(name, branch, skip) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.branchPage(String(branch || ''), skip); }
   gitSearch(name, q) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.searchCommits(q); }
   gitDiff(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.diffText(sha); }
   async gitRefresh(name) {
