@@ -227,10 +227,11 @@ export function mergeGraph(first = [], more = []) {
 export const PAGE = 100, SEARCH_MIN = 2, SEARCH_LEN = 80, SKIP_MAX = 20000;   // SKIP_MAX is the deepest page the server reads (lib/git-watch.mjs)
 // ---------- other branches (R016): origin branches with no lane, folded under the graph ----------
 // state.others: [{ name, sha, author, at }] newest first. open: the branch whose commits are showing; page: { commits, more, loading, error }.
-export const othersSummary = state => `${(state?.others || []).length}`;
+export const othersSummary = state => `${(state?.others || []).length + (Number(state?.othersMore) || 0)}`;
 export function othersHTML(state, { open = null, page = null, sel = null, detail = '', now = Date.now() } = {}) {
   const rows = state?.others || [];
   if (!rows.length) return '<p class="gp-none">Every branch on GitHub is already shown above.</p>';
+  const more = Number(state?.othersMore) || 0;
   return rows.map(o => {
     const isOpen = open === o.name, who = authorName(o.author, state);
     const body = !isOpen ? '' : `<div class="gp-ob-body">${!page || (page.loading && !page.commits) ? '<p class="gp-none">Reading the commits…</p>'
@@ -238,7 +239,7 @@ export function othersHTML(state, { open = null, page = null, sel = null, detail
       ${page?.more ? `<div class="gp-more"><button class="gp-btn" data-act="obmore"${page.loading ? ' disabled' : ''}>${page.loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>` : ''}</div>`;
     return `<div class="gp-ob${isOpen ? ' open' : ''}"><button class="gp-ob-top" data-act="obranch" data-name="${esc(o.name)}" aria-expanded="${isOpen}">${icon('branch')}<span class="gp-ob-name" title="${esc(o.name)}">${esc(o.name)}</span>
       <span class="gp-author${who === 'You' ? ' you' : ''}"><i></i>${esc(who)}</span><span class="gp-time">${esc(o.at ? ago(o.at, now) : '')}</span></button>${body}</div>`;
-  }).join('');
+  }).join('') + (more > 0 ? `<p class="gp-hits-note">${more} more branch${more === 1 ? '' : 'es'} not listed (the newest ${rows.length} are shown).</p>` : '');
 }
 export const moreHTML = (loading = false) => `<div class="gp-more"><button class="gp-btn" data-act="morelog"${loading ? ' disabled' : ''}>${loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>`;
 // The search box in the Branches head: matches commit titles, authors and file names over the whole history.

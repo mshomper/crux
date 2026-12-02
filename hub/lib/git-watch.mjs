@@ -56,11 +56,19 @@ export function parseWorktrees(text) {
 
 // The origin branches that are not drawn as lanes: refRows are for-each-ref lines split on tabs (refname, sha, committer, unix time);
 // shown is the set of branch names already on the page (main, docs/decisions, open-PR branches, worker lanes). Newest first, at most 100.
-export function otherBranches(refRows, shown) {
-  return refRows.filter(r => String(r[0]).startsWith('refs/remotes/origin/')).map(([ref, sha, who, at]) => ({ name: ref.slice('refs/remotes/origin/'.length), sha: String(sha || '').toLowerCase(), who, at }))
+// info (optional) gets .more: how many were left out by the cap.
+export function otherBranches(refRows, shown, info = {}) {
+  const all = refRows.filter(r => String(r[0]).startsWith('refs/remotes/origin/')).map(([ref, sha, who, at]) => ({ name: ref.slice('refs/remotes/origin/'.length), sha: String(sha || '').toLowerCase(), who, at }))
     .filter(o => o.name !== 'HEAD' && plainBranch(o.name) && plainSha(o.sha) && !shown.has(o.name))
     .map(o => ({ name: o.name, sha: o.sha, author: plainName(o.who) || 'someone', at: (Number(o.at) || 0) * 1000 }))
-    .sort((a, b) => b.at - a.at).slice(0, OTHERS_MAX);
+    .sort((a, b) => b.at - a.at);
+  info.more = Math.max(0, all.length - OTHERS_MAX);
+  return all.slice(0, OTHERS_MAX);
+}
+// Every origin branch's tip (name -> sha), shown or not: what the other-branch watch compares the next poll with, so a branch that moves
+// into the list (its PR closed, a worktree removed, the cap) is not taken for a fresh push.
+export function originTips(refRows) {
+  return new Map(refRows.filter(r => String(r[0]).startsWith('refs/remotes/origin/') && plainSha(r[1])).map(r => [r[0].slice('refs/remotes/origin/'.length), String(r[1]).toLowerCase()]).filter(([n]) => n !== 'HEAD'));
 }
 
 // `git log --format=%H%x00%P%x00%an%x00%at%x00%s%x00%D` -> commits for the graph (the page draws the lanes).
@@ -306,19 +314,21 @@ export class GitWatch {
     if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
     if (prsRaw || closed.length || runs.length) reached = true;
     // 4. the graph
-    let others = null;
+    let others = null, tips = null;
     const graph = await tryStep('graph', async () => {
       // The one for-each-ref also tells the other branches on origin (no more git calls, no network): name, tip, last committer, time.
       const refRows = (await this.run('git', ['for-each-ref', '--format=%(refname)%09%(objectname)%09%(committername)%09%(committerdate:unix)'], this.dir)).split(/\r?\n/).filter(Boolean).map(l => l.split('\t'));
       const known = new Set(refRows.map(r => r[0]));
-      others = otherBranches(refRows, new Set(['main', 'docs/decisions', ...prs.map(p => p.branch), ...worktrees.filter(w => w.mine && w.branch).map(w => w.branch), ...this.hubMade.branches()]));
+      const info = {};
+      others = otherBranches(refRows, new Set(['main', 'docs/decisions', ...prs.map(p => p.branch), ...worktrees.filter(w => w.mine && w.branch).map(w => w.branch), ...this.hubMade.branches()]), info);
+      st.othersMore = info.more; tips = originTips(refRows);
       const want = ['refs/remotes/origin/main', 'refs/remotes/origin/docs/decisions', ...prs.map(p => `refs/remotes/origin/${p.branch}`), ...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => `refs/heads/${w.branch}`)].filter(r => known.has(r));
       this.graphRefs = [...new Set(want)];
       st.graphKey = refsKey(this.graphRefs);
       if (!want.length) return [];
       return parseLog(await this.run('git', ['log', '--date-order', '-n', String(GRAPH_PAGE), `--format=${LOG_FORMAT}`, ...this.graphRefs], this.dir));
     }, []);
-    if (others) { st.others = others; await tryStep('other branches', () => this.watchOthers(others, st)); }
+    if (others) { st.others = others; await tryStep('other branches', () => this.watchOthers(others, tips, st, fetched)); }
     // 5. events
     const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
     const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
@@ -332,15 +342,19 @@ export class GitWatch {
 
   // Other branches (R016): when someone other than you or a hub agent pushes new commits to one, one feed line, never a wake. The first
   // poll after a start only seeds what each tip is. Fixed fields only (a plain name, a count, a short sha).
-  async watchOthers(others, st) {
-    const prev = this.otherTips; this.otherTips = new Map(others.map(o => [o.name, o.sha]));
+  // tips: every origin branch's tip, listed or not. The first poll seeds only from a fetch that worked (not from refs that may be stale).
+  async watchOthers(others, tips, st, fetched = true) {
+    const prev = this.otherTips;
+    if (!prev && !fetched) return;
+    this.otherTips = tips;
     if (!prev) return;
     const owners = this.hubMade.owners(), mine = a => [st.gh?.login, st.gitUser].some(n => n && String(n).toLowerCase() === String(a).toLowerCase());
     for (const o of others) {
       const before = prev.get(o.name);
       if (before === o.sha || owners[o.name]) continue;
       let authors;
-      try { authors = String(await this.run('git', ['log', '-n', '50', '--format=%an', before ? `${before}..${o.sha}` : `refs/remotes/origin/main..${o.sha}`], this.dir)).split(/\r?\n/).filter(Boolean); }
+      // The new commits: old tip to new, without main's own commits and without merge commits (someone merging main into their branch).
+      try { authors = String(await this.run('git', ['log', '-n', '50', '--no-merges', '--format=%an', before ? `${before}..${o.sha}` : `refs/remotes/origin/main..${o.sha}`, '--not', 'refs/remotes/origin/main'], this.dir)).split(/\r?\n/).filter(Boolean); }
       catch { authors = [o.author]; }   // the old tip is gone (a force push): the tip's own author, one commit
       const theirs = authors.map(a => plainName(a) || 'someone').filter(a => !mine(a));
       const key = `o:${o.name}:${o.sha}`;

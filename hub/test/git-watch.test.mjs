@@ -480,7 +480,9 @@ test('someone else\'s push to such a branch is one feed line, never a wake; the 
   assert.equal(others().length, 1);
   const e = others()[0];
   assert.deepEqual([e.kind, e.ref, e.actor, e.count, e.hubMade, e.woke, e.wouldWake, e.sha, e.pr], ['other_push', 'feat/offline-sync', 'Colleague One', 2, false, false, null, SHA(16).slice(0, 7), null]);
-  assert.deepEqual(f.calls.filter(c => c.args[0] === 'log' && c.args.includes('--format=%an')).at(-1).args.slice(-1), [`${SHA(6)}..${SHA(16)}`], 'the new commits are the old tip to the new');
+  const range = f.calls.filter(c => c.args[0] === 'log' && c.args.includes('--format=%an')).at(-1).args;
+  assert.deepEqual(range.slice(-3), [`${SHA(6)}..${SHA(16)}`, '--not', 'refs/remotes/origin/main'], 'the new commits are the old tip to the new, without main\'s own');
+  assert.ok(range.includes('--no-merges'), 'a merge of main into the branch is not a commit of theirs');
   await w.poll(); assert.equal(others().length, 1, 'the same push is not filed twice');
   assert.equal(woken().length, 0); assert.equal(log.ofType('git_event').filter(x => x.wouldWake).length, 0, 'never a would-wake, never critical');
   const feed = w.view().feed.find(x => x.kind === 'other_push'); assert.equal(feed.count, 2); assert.equal(feed.wouldWake, null);
@@ -488,7 +490,34 @@ test('someone else\'s push to such a branch is one feed line, never a wake; the 
   f.world.authors = ['Ana Test']; f.world.refs = REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 16, 'Colleague One', 1799600000), refLine('refs/remotes/origin/chore/lint-pass', 20, 'Ana Test', 1799700000));
   await w.poll();
   assert.deepEqual(others().at(-1) && [others().at(-1).ref, others().at(-1).actor, others().at(-1).count], ['chore/lint-pass', 'Ana Test', 1]);
-  assert.deepEqual(f.calls.filter(c => c.args.includes('--format=%an')).at(-1).args.slice(-1), [`refs/remotes/origin/main..${SHA(20)}`]);
+  assert.deepEqual(f.calls.filter(c => c.args.includes('--format=%an')).at(-1).args.slice(-3), [`refs/remotes/origin/main..${SHA(20)}`, '--not', 'refs/remotes/origin/main']);
+});
+
+test('a branch that moves into the list (its PR closed unmerged) is not taken for a fresh push; the first poll seeds only from a fetch that worked', async t => {
+  const refs = tip => REFS(...BASE_REFS, ['refs/remotes/origin/feat/offline-sync', String(tip).padEnd(40, '0'), 'Colleague One', 1799600000].join('\t'));
+  const pr = { number: 9, title: 'T', headRefName: 'feat/offline-sync', headRefOid: String(6).padEnd(40, '0'), isDraft: false, author: { login: 'colleague-gh' }, statusCheckRollup: [] };
+  const { w, f, log } = watch(t, { refs: refs(6), prs: [pr], authors: ['Colleague One'] });
+  const others = () => log.ofType('git_event').filter(e => e.kind === 'other_push');
+  await w.poll();
+  assert.deepEqual((await w.poll()).others.map(o => o.name), [], 'with an open PR the branch is a PR lane, not an other branch');
+  f.world.prs = [];   // the PR is closed unmerged: the branch has no lane now, same tip
+  assert.deepEqual((await w.poll()).others.map(o => o.name), ['feat/offline-sync']);
+  assert.equal(others().length, 0, 'moving into the list is not a push');
+  f.world.refs = refs(7); await w.poll(); assert.equal(others().length, 1, 'but a real push to it is, from then on');
+  // the 100 cap: a branch that falls under it and comes back
+  const many = Array.from({ length: 103 }, (_, i) => ['refs/remotes/origin/b' + i, String(i + 1).padEnd(40, '0'), 'A', String(1700000000 + i)].join('\t'));
+  const c = watch(t, { refs: REFS(...BASE_REFS, ...many), authors: ['Colleague One'] });
+  const v = await c.w.poll();
+  assert.deepEqual([v.others.length, v.othersMore], [100, 3]);
+  const cut = many.slice(0, 5); c.f.world.refs = REFS(...BASE_REFS, ...many.slice(5), ...cut.map(r => r.replace(/\t17000000(\d\d)$/, (m, d) => `\t1700001${d}`)));   // the oldest five get a newer time, nothing moves
+  await c.w.poll(); assert.equal(c.log.ofType('git_event').filter(e => e.kind === 'other_push').length, 0, 'branches that change places in the list are not pushes');
+  // a first poll whose fetch failed does not seed: the next good one does, and only a later move is news
+  let down = true;
+  const g = watch(t, { refs: refs(6), authors: ['Colleague One'], fail: k => (down && /^git fetch/.test(k) ? { message: 'network is down' } : null) });
+  const news = () => g.log.ofType('git_event').filter(e => e.kind === 'other_push');
+  await g.w.poll(); g.f.world.refs = refs(7);
+  down = false; await g.w.poll(); assert.equal(news().length, 0, 'the first good fetch seeds; the move since the stale refs is not news');
+  g.f.world.refs = refs(8); await g.w.poll(); assert.equal(news().length, 1);
 });
 
 test('one push, one line: GitHub\'s generic push line and the ls-remote "Someone pushed" line for a push the other-branch line covers are left out of the feed', async t => {

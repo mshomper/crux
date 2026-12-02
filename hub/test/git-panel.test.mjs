@@ -583,6 +583,9 @@ test('other branches: a folded section with a count, rows of name, last pusher a
   assert.match(html, /<span class="gp-author"><i><\/i>Ana Test<\/span><span class="gp-time">60 min ago<\/span>/); assert.match(html, /gp-author you"><i><\/i>You<\/span><span class="gp-time">3 d ago/, 'Matt reads as You');
   assert.doesNotMatch(html, /<b>x<\/b>|<i>Eve/);
   assert.match(othersHTML({ others: [] }), /already shown above/); assert.equal(othersSummary({}), '0');
+  assert.equal(othersSummary({ others: OTHERS, othersMore: 30 }), '33', 'the count on the fold includes the ones the cap left out');
+  assert.match(othersHTML({ others: OTHERS, othersMore: 30 }), /<p class="gp-hits-note">30 more branches not listed \(the newest 3 are shown\)\.<\/p>$/);
+  assert.match(othersHTML({ others: OTHERS, othersMore: 1 }), /1 more branch not listed/); assert.doesNotMatch(othersHTML({ others: OTHERS, othersMore: 0 }), /not listed/);
   await p.click('sec', {}, { sec: 'others' }); assert.doesNotMatch(p.els['git-body'].innerHTML, /gp-sec closed" data-sec="others"/, 'unfolds on a tap');
   const css = readFileSync(new URL('../public/git.css', import.meta.url), 'utf8');
   assert.match(css, /\.gp-ob-top\{[^}]*grid-template-columns:auto minmax\(0,1fr\) minmax\(0,110px\) 64px/); assert.match(css, /@media \(pointer:coarse\)\{\.gp-ob-top\{min-height:44px\}\}/); assert.doesNotMatch(css, /overflow-x:\s*(auto|scroll)/);
