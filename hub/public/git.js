@@ -144,6 +144,7 @@ export function activityLine(ev, { you = null, gitUser = null, owners = {}, now 
   const T = {
     push: { i: 'push', tx: `pushed ${sha} to ${ref}` },
     force_push: { i: 'push', tx: `force-pushed ${sha} to ${ref}` },
+    other_push: { i: 'push', tx: `pushed ${Number(ev.count) || 1} commit${Number(ev.count) === 1 || !ev.count ? '' : 's'} to ${ref}` },   // someone else's push to a branch with no PR (R016): a feed line only
     branch_created: { i: 'branch', tx: `made the branch ${ref}` },
     branch_deleted: { i: 'x', tx: `deleted the branch ${ref}` },
     pr_merged: { i: 'merge', tx: `merged <b>#${esc(ev.pr)}</b> ${ref ? `(${ref}) ` : ''}${sha ? `as ${sha}` : ''}` },
@@ -224,15 +225,30 @@ export function mergeGraph(first = [], more = []) {
   return out;
 }
 export const PAGE = 100, SEARCH_MIN = 2, SEARCH_LEN = 80, SKIP_MAX = 20000;   // SKIP_MAX is the deepest page the server reads (lib/git-watch.mjs)
+// ---------- other branches (R016): origin branches with no lane, folded under the graph ----------
+// state.others: [{ name, sha, author, at }] newest first. open: the branch whose commits are showing; page: { commits, more, loading, error }.
+export const othersSummary = state => `${(state?.others || []).length}`;
+export function othersHTML(state, { open = null, page = null, sel = null, detail = '', now = Date.now() } = {}) {
+  const rows = state?.others || [];
+  if (!rows.length) return '<p class="gp-none">Every branch on GitHub is already shown above.</p>';
+  return rows.map(o => {
+    const isOpen = open === o.name, who = authorName(o.author, state);
+    const body = !isOpen ? '' : `<div class="gp-ob-body">${!page || (page.loading && !page.commits) ? '<p class="gp-none">Reading the commits…</p>'
+      : page.error ? `<p class="gp-none">${esc(page.error)}</p>` : hitsHTML({ commits: page.commits, more: false }, { sel, detail, state, act: 'ohit' })}
+      ${page?.more ? `<div class="gp-more"><button class="gp-btn" data-act="obmore"${page.loading ? ' disabled' : ''}>${page.loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>` : ''}</div>`;
+    return `<div class="gp-ob${isOpen ? ' open' : ''}"><button class="gp-ob-top" data-act="obranch" data-name="${esc(o.name)}" aria-expanded="${isOpen}">${icon('branch')}<span class="gp-ob-name" title="${esc(o.name)}">${esc(o.name)}</span>
+      <span class="gp-author${who === 'You' ? ' you' : ''}"><i></i>${esc(who)}</span><span class="gp-time">${esc(o.at ? ago(o.at, now) : '')}</span></button>${body}</div>`;
+  }).join('');
+}
 export const moreHTML = (loading = false) => `<div class="gp-more"><button class="gp-btn" data-act="morelog"${loading ? ' disabled' : ''}>${loading ? 'Reading…' : `Show next ${PAGE}`}</button></div>`;
 // The search box in the Branches head: matches commit titles, authors and file names over the whole history.
 export const searchHTML = query => `<div class="gp-search">${icon('search')}<input type="search" data-search maxlength="${SEARCH_LEN}" placeholder="Search titles, authors, files" aria-label="Search the history" autocomplete="off" spellcheck="false" value="${esc(query)}">${query ? `<button type="button" data-act="clear" aria-label="Clear the search" title="Clear the search">${icon('x')}</button>` : ''}</div>`;
 // Search results as plain rows (a click opens the commit's files, as in the graph). res: null | { loading } | { error } | { commits, more }.
-export function hitsHTML(res, { sel = null, detail = '', state = null } = {}) {
+export function hitsHTML(res, { sel = null, detail = '', state = null, act = 'hit' } = {}) {
   if (!res || res.loading) return '<p class="gp-none">Searching…</p>';
   if (res.error) return `<p class="gp-none">${esc(res.error)}</p>`;
-  if (!res.commits.length) return '<p class="gp-none">Nothing in the history matches.</p>';
-  const rows = res.commits.map(c => `<div class="gp-hit${sel === c.sha ? ' sel' : ''}" data-act="hit" data-sha="${esc(c.sha)}" role="button" tabindex="0">
+  if (!res.commits.length) return `<p class="gp-none">${act === 'hit' ? 'Nothing in the history matches.' : 'No commits.'}</p>`;
+  const rows = res.commits.map(c => `<div class="gp-hit${sel === c.sha ? ' sel' : ''}" data-act="${act}" data-sha="${esc(c.sha)}" role="button" tabindex="0">
       <span class="gp-s">${esc(c.subject)}</span><span class="gp-author${authorName(c.author, state) === 'You' ? ' you' : ''}"><i></i>${esc(authorName(c.author, state))}</span><span class="gp-time">${esc(timeShort(c.at))}</span></div>${sel === c.sha ? detail : ''}`).join('');
   return rows + (res.more ? `<p class="gp-hits-note">Showing the newest ${res.commits.length}. Narrow the search to see others.</p>` : '');
 }
@@ -268,11 +284,11 @@ export class GitPanel {
   // get(path) / post(path, body) -> json. answer(cardId, index, text), openThread(). toast(msg). now(): the clock.
   constructor({ root, project, agents = () => [], cards = () => [], get, post, answer, openThread, toast = () => { }, now = () => Date.now(), timers = { setInterval, clearInterval } }) {
     Object.assign(this, { root, project, agents, cards, get, post, answer, openThread, toast, now, timers: { setTimeout: (...a) => setTimeout(...a), clearTimeout: t => clearTimeout(t), ...timers } });
-    this.resetProject(); this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.closed = new Set(['wt']); this.actsShown = 7;
+    this.resetProject(); this.data = null; this.loadedFor = null; this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set(); this.closed = new Set(['wt', 'others']); this.actsShown = 7;
     this.pollTimer = null; this.tickTimer = null; this.busy = false;
     root.addEventListener('click', e => this.click(e));
     root.addEventListener('keydown', e => {
-      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-act="commit"], [data-act="hit"]')) { e.preventDefault(); this.click(e); }
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-act="commit"], [data-act="hit"], [data-act="ohit"]')) { e.preventDefault(); this.click(e); }
       else if (e.key === 'Escape' && e.target.matches?.('[data-search]') && this.query) { e.preventDefault(); this.setQuery(''); }
     });
     root.addEventListener('input', e => { if (e.target.matches?.('[data-search]')) this.typed(e.target.value); });
@@ -284,6 +300,26 @@ export class GitPanel {
     this.extra = []; this.extraSig = null; this.moreFlag = null; this.loadingMore = false; this.lane = null; this.query = ''; this.results = null;
     this.timers?.clearTimeout?.(this.searchTimer); this.searchTimer = null;
     this.sel = null; this.files = new Map(); this.openPR = new Set(); this.answering = new Set();
+    this.obranch = null; this.opage = null; this.osel = null;   // the other branch that is open, its commits, and the commit open in it
+  }
+  // An other branch's row was tapped: its commits open under it (one branch at a time); tapped again, they close.
+  async openOther(name) {
+    this.sync();
+    if (this.obranch === name) { this.obranch = null; this.opage = null; this.osel = null; return this.render(); }
+    this.obranch = name; this.opage = { loading: true }; this.osel = null; this.render();
+    return this.loadBranch(0);
+  }
+  async loadBranch(skip) {
+    const name = this.obranch, ep = this.epoch; if (!name) return;
+    const keep = skip ? this.opage?.commits || [] : [];
+    this.opage = { ...(this.opage || {}), commits: keep.length ? keep : undefined, loading: true, error: null }; this.render();
+    let res;
+    try { res = await this.get(`/api/git/${encodeURIComponent(this.name())}/branch?name=${encodeURIComponent(name)}&skip=${skip}`); }
+    catch (e) { res = { error: e.message || 'Could not read that branch.' }; }
+    this.sync();
+    if (this.epoch !== ep || this.obranch !== name) return;
+    this.opage = res.error ? { commits: keep.length ? keep : undefined, error: res.error } : { commits: mergeGraph(keep, res.commits || []), more: !!res.more && skip + PAGE < SKIP_MAX, tip: res.tip };
+    this.render();
   }
   // Called wherever the panel is touched: when the project is not the one the panel holds, its view is reset at that moment.
   sync() {
@@ -352,7 +388,11 @@ export class GitPanel {
     this.sync();
     if (this.epoch !== ep) return;   // the project changed while this was in flight: its reply is not for what is shown now
     if (error) this.error = error; else { this.data = data; this.error = null; }
+    // An open other branch that has moved on (a new push), or is gone from GitHub: read it again, or close it.
+    const row = this.obranch ? (this.data?.others || []).find(o => o.name === this.obranch) : null;
+    if (this.obranch && !row) { this.obranch = null; this.opage = null; this.osel = null; }
     this.render();
+    if (row && this.opage?.tip && row.sha !== this.opage.tip && !this.opage.loading) this.loadBranch(0);
   }
   rerender() { if (this.data) this.render(); }
   model() { return buildLanes({ graph: this.graphRows(), prs: this.data.prs, worktrees: this.data.worktrees, owners: this.data.owners || {}, agents: this.agents(), runs: this.data.runs, you: this.data }); }
@@ -382,6 +422,8 @@ export class GitPanel {
     const graphBody = searching ? hitsHTML(this.results, { sel: this.sel, detail, state: d })
       : graphHTML(shown, { sel: si ? this.sel : null, detail, project: this.name() }) + (this.hasMore() ? moreHTML(this.loadingMore) : '');
     const graphSum = searching ? (this.results?.commits ? `${this.results.commits.length}${this.results.more ? '+' : ''} found` : 'searching') : this.lane ? `only ${this.lane}` : `${model.lanes.length === 1 ? 'main' : `main + ${model.lanes.length - 1} more`}`;
+    const ohit = this.osel ? (this.opage?.commits || []).find(c => c.sha === this.osel) : null;
+    const odetail = ohit ? commitDetailHTML({ ...ohit, author: authorName(ohit.author, d) }, this.files.get(ohit.sha), { project: this.name(), lane: null }) : '';
     const focus = body.querySelector?.('[data-search]'), keepFocus = !!focus && this.root.ownerDocument?.activeElement === focus, caret = keepFocus ? focus.selectionStart : 0;
     const note = reachNote(d, this.now());
     const sec = (id, label, sum, inner, extra = '') => `<div class="gp-sec${this.closed.has(id) ? ' closed' : ''}" data-sec="${id}"><button class="gp-sec-head" data-act="sec" aria-expanded="${!this.closed.has(id)}"><span class="lbl">${label}</span><span class="sum">${esc(sum)}</span>${icon('chev', 'chev')}</button><div class="gp-sec-body"><div><div class="gp-inner">${extra}${inner}</div></div></div></div>`;
@@ -389,6 +431,7 @@ export class GitPanel {
       + (this.error ? `<p class="gp-note">${icon('warn')}<span>${esc(this.error)}</span></p>` : '')
       + sec('pr', 'Pull requests', prSummary(d, plates), prsHTML(d, { plates, open: this.openPR, agents: this.agents(), answering: this.answering }))
       + sec('graph', 'Branches', graphSum, graphBody, searchHTML(this.query) + (searching ? '' : legendHTML(model.lanes, this.lane)))
+      + sec('others', 'Other branches', othersSummary(d), othersHTML(d, { open: this.obranch, page: this.opage, sel: this.osel, detail: odetail, now: this.now() }))
       + sec('wt', 'Worktrees', worktreeSummary(wts), worktreesHTML(wts))
       + sec('act', 'GitHub activity', 'every 90 s', activityHTML(d, { shown: this.actsShown, now: this.now() }), `<div class="gp-rule"><span class="gp-woke">${icon('wake')}</span> ${esc(WAKE_RULE)}</div>`);
     if (body.dataset.html !== html) {
@@ -414,20 +457,22 @@ export class GitPanel {
     }
     if (act === 'lane') { const n = t.dataset.lane; this.lane = this.lane === n ? null : n; this.sel = null; return this.render(); }
     if (act === 'morelog') return this.loadMore();
+    if (act === 'obranch') return this.openOther(t.dataset.name);
+    if (act === 'obmore') return this.loadBranch((this.opage?.commits || []).length);
     if (act === 'clear') return this.setQuery('');
-    if (act === 'commit' || act === 'hit') {
+    if (act === 'commit' || act === 'hit' || act === 'ohit') {
       this.sync();
       const sha = t.dataset.sha, name = this.name(), ep = this.epoch;
-      this.sel = this.sel === sha ? null : sha;
+      if (act === 'ohit') this.osel = this.osel === sha ? null : sha; else this.sel = this.sel === sha ? null : sha;
       this.render();
-      if (this.sel && !this.files.has(sha)) {
+      if ((act === 'ohit' ? this.osel : this.sel) && !this.files.has(sha)) {
         let got;
         try { got = await this.get(`/api/git/${encodeURIComponent(name)}/commit/${sha}`); }
         catch (err) { got = { error: err.message || 'Could not read the files.' }; }
         this.sync();
         if (this.epoch !== ep) return;
         this.files.set(sha, got);
-        if (this.sel === sha) this.render();
+        if (this.sel === sha || this.osel === sha) this.render();
       }
     }
   }

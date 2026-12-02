@@ -43,7 +43,10 @@ function fake(dir, over = {}) {
     if (/^git show --stat/.test(k)) return world.patch ?? 'commit x\n';
     if (/^git rev-parse --abbrev-ref HEAD/.test(k)) return `${world.head || 'feat/x'}\n`;
     if (/^git rev-parse refs\/heads\//.test(k)) return `${world.pushed || SHA(9)}\n`;
-    if (/^git for-each-ref/.test(k)) return 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\n';
+    if (/^git for-each-ref/.test(k)) return world.refs ?? 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\n';
+    if (/^git config user\.name/.test(k)) return `${world.gitUser || ''}\n`;
+    if (/^git log .*--format=%an/.test(k)) { if (world.authorsFail) throw new Error('bad revision'); return `${(world.authors || []).join('\n')}\n`; }
+    if (/^git log .*refs\/remotes\/origin\/(?!main )/.test(k) && world.branchLog) return world.branchLog(k);
     if (/^git log/.test(k)) return `${SHA(1)}\0${SHA(0)}\0Matt\0${1700000000}\0${INJECT}\0HEAD -> main, origin/main\n`;
     if (/^git ls-remote/.test(k)) return world.remoteHeads || '';
     if (/^gh api user/.test(k.replace('C:/Program Files/GitHub CLI/gh.exe', 'gh'))) return `${world.login}\n`;
@@ -435,4 +438,87 @@ test('the hub serves the state and feed for a project, and Refresh obeys the 15 
   assert.equal(p.gitWatch.hubMade.list.length, 1);
   assert.throws(() => hub.gitView('nope'));
   p.gitWatch.stop();
+});
+
+// ---------- other branches (R016) ----------
+const refLine = (ref, n, who, at) => `${ref}\t${SHA(n)}\t${who}\t${at}`;
+const REFS = (...rows) => `${rows.join('\n')}\n`;
+const BASE_REFS = [refLine('refs/remotes/origin/main', 1, 'Matt', 1800000000), refLine('refs/remotes/origin/docs/decisions', 3, 'Matt', 1799990000), refLine('refs/heads/feat/x', 2, 'Matt', 1799999000)];
+
+test('other branches: the origin branches no lane shows, newest first, with plain names; shown ones, HEAD and odd names are left out', async t => {
+  const { otherBranches } = await import('../lib/git-watch.mjs');
+  const rows = [refLine('refs/remotes/origin/main', 1, 'Matt', 100), refLine('refs/remotes/origin/HEAD', 1, 'Matt', 100), refLine('refs/remotes/origin/docs/decisions', 3, 'Matt', 100), refLine('refs/remotes/origin/feat/open-pr', 4, 'Matt', 100),
+    refLine('refs/remotes/origin/feat/worker-lane', 5, 'Matt', 100), refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 300), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 500),
+    refLine('refs/remotes/origin/odd name', 8, 'X', 400), refLine('refs/remotes/origin/bad;rm', 9, 'X', 400), refLine('refs/remotes/origin/no-sha', 'zz', 'X', 400).replace(SHA('zz'), 'nothex'), refLine('refs/heads/local-only', 10, 'Matt', 900),
+    refLine('refs/remotes/origin/feat/<script>', 11, '<b>Evil</b>', 600), refLine('refs/remotes/origin/feat/old-work', 12, 'Ana Test', 50)].map(l => l.split('\t'));
+  const got = otherBranches(rows, new Set(['main', 'docs/decisions', 'feat/open-pr', 'feat/worker-lane']));
+  assert.deepEqual(got.map(o => o.name), ['chore/lint-pass', 'feat/offline-sync', 'feat/old-work'], 'shown branches, HEAD, local-only refs and unsafe names are not listed');
+  assert.deepEqual(got[0], { name: 'chore/lint-pass', sha: SHA(7), author: 'Ana Test', at: 500000 });
+  assert.equal(otherBranches([['refs/remotes/origin/a', SHA(1), '<b>x</b>', '5']], new Set())[0].author, 'someone', 'a name with odd characters is replaced, not passed on');
+  assert.deepEqual(otherBranches(Array.from({ length: 130 }, (_, i) => [`refs/remotes/origin/b${i}`, SHA(1), 'A', String(i)]), new Set()).length, 100);
+});
+
+test('a poll lists the other branches in the state with no extra git calls, and leaves out open-PR, worker and decision branches', async t => {
+  const { w, f } = watch(t, { prs: [{ number: 5, title: 'T', headRefName: 'feat/open-pr', headRefOid: SHA(4), isDraft: false, author: { login: 'matt-gh' }, statusCheckRollup: [] }],
+    refs: REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/open-pr', 4, 'Matt', 1799000000), refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 1799500000), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 1799800000), refLine('refs/remotes/origin/feat/x', 2, 'Matt', 1799999000)) });
+  const v = await w.poll();
+  assert.deepEqual(v.others.map(o => [o.name, o.author]), [['chore/lint-pass', 'Ana Test'], ['feat/offline-sync', 'Colleague One']], 'feat/x is a worker lane, feat/open-pr has a PR');
+  assert.equal(f.calls.filter(c => c.args[0] === 'for-each-ref').length, 1, 'the one for-each-ref the graph already ran');
+  assert.equal(f.calls.filter(c => c.args[0] === 'fetch').length, 1); assert.equal(f.calls.filter(c => c.args[0] === 'ls-remote').length, 0, 'no new network calls');
+  assert.deepEqual(Object.keys(v.others[0]), ['name', 'sha', 'author', 'at']);
+  const hubMade = w.hubMade; hubMade.add({ kind: 'push', agent: 'git-builder', ref: 'feat/offline-sync', sha: SHA(6) });
+  assert.deepEqual((await w.poll()).others.map(o => o.name), ['chore/lint-pass'], 'a branch the hub\'s agents pushed is a worker branch, not an other one');
+});
+
+test('someone else\'s push to such a branch is one feed line, never a wake; the first poll after a start only seeds', async t => {
+  const { w, f, log, woken } = watch(t, { gitUser: 'Matt S', refs: REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 1799500000)) });
+  const others = () => log.ofType('git_event').filter(e => e.kind === 'other_push');
+  await w.poll(); assert.equal(others().length, 0, 'the first poll seeds');
+  await w.poll(); assert.equal(others().length, 0, 'nothing moved');
+  f.world.authors = ['Colleague One', 'Colleague One']; f.world.refs = REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 16, 'Colleague One', 1799600000));
+  await w.poll();
+  assert.equal(others().length, 1);
+  const e = others()[0];
+  assert.deepEqual([e.kind, e.ref, e.actor, e.count, e.hubMade, e.woke, e.wouldWake, e.sha, e.pr], ['other_push', 'feat/offline-sync', 'Colleague One', 2, false, false, null, SHA(16).slice(0, 7), null]);
+  assert.deepEqual(f.calls.filter(c => c.args[0] === 'log' && c.args.includes('--format=%an')).at(-1).args.slice(-1), [`${SHA(6)}..${SHA(16)}`], 'the new commits are the old tip to the new');
+  await w.poll(); assert.equal(others().length, 1, 'the same push is not filed twice');
+  assert.equal(woken().length, 0); assert.equal(log.ofType('git_event').filter(x => x.wouldWake).length, 0, 'never a would-wake, never critical');
+  const feed = w.view().feed.find(x => x.kind === 'other_push'); assert.equal(feed.count, 2); assert.equal(feed.wouldWake, null);
+  // a branch that is new after the seed: its commits since main
+  f.world.authors = ['Ana Test']; f.world.refs = REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 16, 'Colleague One', 1799600000), refLine('refs/remotes/origin/chore/lint-pass', 20, 'Ana Test', 1799700000));
+  await w.poll();
+  assert.deepEqual(others().at(-1) && [others().at(-1).ref, others().at(-1).actor, others().at(-1).count], ['chore/lint-pass', 'Ana Test', 1]);
+  assert.deepEqual(f.calls.filter(c => c.args.includes('--format=%an')).at(-1).args.slice(-1), [`refs/remotes/origin/main..${SHA(20)}`]);
+});
+
+test('not Matt: his own pushes (GitHub login or git user), the hub agents\' and a force push whose old tip is gone are handled; mixed authors count only the others\'', async t => {
+  const { w, f, log } = watch(t, { gitUser: 'Matt S', refs: REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 1799500000), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 1799400000)) });
+  const others = () => log.ofType('git_event').filter(e => e.kind === 'other_push');
+  await w.poll();
+  const move = (branch, n, authors, ref = REFS(...BASE_REFS)) => { f.world.authors = authors; f.world.refs = REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', n, 'X', 1799600000 + n), refLine('refs/remotes/origin/chore/lint-pass', 7, 'Ana Test', 1799400000)); return w.poll(); };
+  await move('feat/offline-sync', 11, ['matt-gh', 'MATT S']); assert.equal(others().length, 0, 'GitHub login and git user, in any case, are Matt');
+  await move('feat/offline-sync', 12, ['Matt S', 'Colleague One', 'Matt S']);
+  assert.deepEqual(others().map(e => [e.actor, e.count]), [['Colleague One', 1]], 'mixed: only the other person\'s commits are counted');
+  f.world.authorsFail = true; await move('feat/offline-sync', 13, []);
+  assert.deepEqual(others().at(-1) && [others().at(-1).actor, others().at(-1).count, others().length], ['X', 1, 2], 'a force push: the tip\'s own author, one commit');
+  f.world.authorsFail = false;
+  await move('feat/offline-sync', 14, ['<img src=x onerror=alert(1)>']); assert.equal(others().at(-1).actor, 'someone', 'free text from git is never passed on');
+  // a hub agent's branch is not an other branch at all
+  w.hubMade.add({ kind: 'push', agent: 'git-builder', ref: 'feat/offline-sync', sha: SHA(14) });
+  const before = others().length; await move('feat/offline-sync', 15, ['Colleague One']); assert.equal(others().length, before);
+});
+
+test('a page of one other branch: only listed names reach git, as one ref; the skip is checked', async t => {
+  const { w, f } = watch(t, { refs: REFS(...BASE_REFS, refLine('refs/remotes/origin/feat/offline-sync', 6, 'Colleague One', 1799500000)),
+    branchLog: () => Array.from({ length: 100 }, (_, i) => `${SHA(300 - i)}\0${SHA(299 - i)}\0Colleague One\0${1799500000 - i}\0s${i}\0`).join('\n') });
+  await assert.rejects(() => w.branchPage('feat/offline-sync', 0), /not in the list/, 'before the first poll nothing is listed');
+  await w.poll();
+  const page = await w.branchPage('feat/offline-sync', 0);
+  assert.deepEqual([page.name, page.tip, page.commits.length, page.more], ['feat/offline-sync', SHA(6), 100, true]);
+  assert.deepEqual(Object.keys(page.commits[0]), ['sha', 'author', 'at', 'subject']);
+  const call = f.calls.filter(c => c.args[0] === 'log' && c.args.includes('refs/remotes/origin/feat/offline-sync')).at(-1).args;
+  assert.deepEqual(call.slice(0, 4), ['log', '--date-order', '--skip', '0']); assert.equal(call.at(-1), 'refs/remotes/origin/feat/offline-sync');
+  await w.branchPage('feat/offline-sync', 100); assert.ok(f.calls.at(-1).args.includes('100'));
+  for (const bad of ['main', '--output=x', 'feat/offline-sync --all', '../x', '']) await assert.rejects(() => w.branchPage(bad, 0), /not in the list/, bad);
+  for (const skip of [-1, 1.5, 'abc', 99999]) await assert.rejects(() => w.branchPage('feat/offline-sync', skip), /not a place/, String(skip));
 });

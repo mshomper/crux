@@ -87,6 +87,15 @@
 .gp-hit.sel{background:rgba(111,227,255,.1);box-shadow:inset 2px 0 0 var(--hud-cyan)}
 .gp-hit .gp-s{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (pointer:coarse){.gp-hit{min-height:44px}}
+/* other branches: a folded list under the graph; a row opens that branch's commits */
+.gp-ob+.gp-ob{border-top:1px solid var(--line)}
+.gp-ob-top{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,110px) 64px;align-items:center;gap:8px;width:100%;min-height:40px;padding:2px 6px;background:none;border:0;border-radius:2px;color:inherit;cursor:pointer;text-align:left;font-size:13px}
+.gp-ob-top:hover,.gp-ob.open>.gp-ob-top{background:rgba(111,227,255,.05)}
+.gp-ob-top .icon{width:14px;height:14px;color:var(--hud-dim)}
+.gp-ob-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px var(--mono)}
+.gp-ob-top .gp-time{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.gp-ob-body{margin:0 0 6px 18px;padding-left:6px;border-left:1px solid var(--line2)}
+@media (pointer:coarse){.gp-ob-top{min-height:44px}}
 .gp-hits-note{margin:2px 6px 6px;color:var(--faint);font:11px var(--mono)}
 .gp-seg{position:relative}
 .gp-lanes{position:absolute;left:0;top:0;pointer-events:none}
