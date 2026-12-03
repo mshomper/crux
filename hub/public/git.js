@@ -11,7 +11,7 @@ import { mergeQuestion } from './merge-question.js';
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = (id, cls = '') => `<svg class="icon ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
 export const ROW = 32, MAX_LANES = 6;
-export const WAKE_RULE = 'A bolt marks what would wake the orchestrator (for now it is only written down, nothing is sent): a CI failure on main or on a worker\'s PR, a push to main or a PR merged or closed from outside the hub, a force push to a worker\'s branch.';
+export const WAKE_RULE = 'A bolt marks what woke the orchestrator: a CI failure on main or on a worker\'s PR, a push to main from outside the hub, a PR closed from outside the hub or merged by someone other than you, a force push to a worker\'s branch. Your own merges only show here.';
 
 // ---------- small things ----------
 export function ago(ms, now = Date.now()) {
@@ -151,7 +151,7 @@ export function activityLine(ev, { you = null, gitUser = null, owners = {}, now 
     pr_closed: { i: 'x', tx: `closed <b>#${esc(ev.pr)}</b> ${ref ? `(${ref})` : ''}` },
     ci_failed: { i: 'x', cls: 'gp-fail', tx: `${ev.pr ? `failed on <b>#${esc(ev.pr)}</b> ${ref}` : 'failed on main'}${ev.run ? ` · run ${esc(ev.run)}` : ''}`, who: 'CI' }
   }[ev.kind] || { i: 'dot', tx: esc(ev.kind || 'event') };
-  return { key: ev.key, icon: T.i, cls: T.cls || '', who: T.who || who, you: !T.who && who === 'You', html: T.tx, at: timeShort(ev.at || ev.ts, now), wake: !!ev.wouldWake && !ev.seeded };
+  return { key: ev.key, icon: T.i, cls: T.cls || '', who: T.who || who, you: !T.who && who === 'You', html: T.tx, at: timeShort(ev.at || ev.ts, now), wake: !!ev.woke, held: !!ev.wouldWake && !ev.woke && !ev.seeded };
 }
 
 // ---------- worktrees ----------
@@ -274,7 +274,7 @@ export function activityHTML(state, { shown = 7, now = Date.now() } = {}) {
   if (!feed.length) return '<p class="gp-none">Nothing yet. The first check only notes what is already there.</p>';
   const lines = feed.slice(0, shown).map(e => activityLine(e, { you: state.you, gitUser: state.gitUser, owners: state.owners || {}, now }));
   return lines.map(a => `<div class="gp-ev"><span class="gp-evi" style="color:${a.cls ? '' : 'var(--muted)'}">${icon(a.icon, a.cls)}</span>
-    <span class="gp-tx"><span class="${a.you ? 'gp-you' : ''}">${esc(a.who)}</span> ${a.html}${a.wake ? `<small><span class="gp-woke">${icon('wake')}would wake the orchestrator</span></small>` : ''}</span>
+    <span class="gp-tx"><span class="${a.you ? 'gp-you' : ''}">${esc(a.who)}</span> ${a.html}${a.wake ? `<small><span class="gp-woke">${icon('wake')}woke the orchestrator</span></small>` : a.held ? `<small><span class="gp-woke">${icon('wake')}waiting to wake the orchestrator</span></small>` : ''}</span>
     <span class="gp-time">${esc(a.at)}</span></div>`).join('') + (feed.length > shown ? '<div class="gp-more"><button class="gp-btn" data-act="older">Show older</button></div>' : '');
 }
 

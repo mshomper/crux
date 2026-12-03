@@ -316,6 +316,16 @@ export class Hub {
     p.gitWatch?.recordToolResult({ agent: agent.name, command: info.command, ok: info.ok, cwd: info.cwd }).catch(() => { });
   }
   // GET /api/git/<project> and its Refresh. A project that is not a git repo (or a test hub) answers with a plain "not watching".
+  // Phase C2: the git watch's wake. The message (fixed fields only, see wakeMessage in lib/git-watch.mjs) goes to the orchestrator like any
+  // hub message, starting one if none is running; the orchestrator thread gets one notice line saying so.
+  gitWake(p, text, events = []) {
+    this.ensureOrchestrator(p).send(text);
+    // The notice is its own step: if it fails, the wake was still sent, so nothing throws and the watch never sends it again.
+    try {
+      const lines = String(text).split('\n').slice(1).map(l => l.replace(/^- /, ''));
+      this.notice(p, 'orchestrator', `GitHub: ${events.length} event${events.length === 1 ? '' : 's'} sent to the orchestrator: ${lines.join('; ')}`);
+    } catch { }
+  }
   // looking: true for the page's own reads: someone has the panel open, so this project's GitHub polls run at the fast rate.
   gitView(name, looking = false) {
     const p = this.project(String(name || ''));
@@ -353,6 +363,7 @@ export class Hub {
     if (this.noAgents) p.desk.local = true;   // a test hub never pushes decision records to the real GitHub
     if (this.watchesGit && p.desk.usable()) {
       p.gitWatch = new GitWatch({ dir: p.dir, name: p.name, log: p.log, run: (this.gitRun || queuedRunner)(p.dir), isPaused: () => this.isPaused(p), seenFile: seenFileOf(p.dir), hubMadeFile: hubMadeFileOf(p.dir),
+        send: (text, events) => this.gitWake(p, text, events),   // phase C2: critical GitHub events wake the orchestrator
         onChange: () => this.emit({ type: 'git_changed', project: p.name }), note: this.noAgents ? null : m => console.warn(m) });   // an open Git panel reloads at once (not logged)
       const t = setTimeout(() => p.gitWatch.start(), 3000);   // after the hub is up; the first poll is not part of start-up
       t.unref?.();

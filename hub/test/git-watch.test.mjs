@@ -119,9 +119,15 @@ test('a force push wakes only on a branch a worker owns; CI failure wakes on mai
   const m = classify({ closed: [
     { number: 74, headRefName: 'feat/a', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(20) } },
     { number: 74, headRefName: 'feat/a', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(21) } },
-    { number: 77, headRefName: 'feat/b', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(22) } },
+    { number: 77, headRefName: 'feat/b', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'colleague-gh' }, mergeCommit: { oid: SHA(22) } },
     { number: 78, headRefName: 'feat/c', mergedAt: null, closedAt: '2026-12-01T11:00:00Z', mergeCommit: null }] }, { hubMade, login: 'matt-gh' });
-  assert.deepEqual(m.map(e => [e.kind, e.pr, e.hubMade, e.actor, e.wouldWake]), [['pr_merged', 74, true, 'you', null], ['pr_merged', 74, false, 'you', 'pr_closed_outside'], ['pr_merged', 77, false, 'you', 'pr_closed_outside'], ['pr_closed', 78, false, 'unknown', 'pr_closed_outside']]);
+  // Matt's own merge outside the hub (his login, not recorded by the hub) does not wake; a colleague's merge and any close do
+  assert.deepEqual(m.map(e => [e.kind, e.pr, e.hubMade, e.actor, e.wouldWake]), [['pr_merged', 74, true, 'you', null], ['pr_merged', 74, false, 'you', null], ['pr_merged', 77, false, 'colleague-gh', 'pr_closed_outside'], ['pr_closed', 78, false, 'unknown', 'pr_closed_outside']]);
+  // the login is compared without regard to case; with no login known nobody is "you", so everything outside wakes
+  const c = classify({ closed: [{ number: 79, headRefName: 'f', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'MATT-GH' }, mergeCommit: { oid: SHA(23) } }] }, { hubMade, login: 'matt-gh' });
+  assert.deepEqual([c[0].actor, c[0].wouldWake], ['you', null]);
+  const n = classify({ closed: [{ number: 79, headRefName: 'f', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(23) } }] }, { hubMade });
+  assert.deepEqual([n[0].actor, n[0].wouldWake], ['matt-gh', 'pr_closed_outside'], 'without a known login nothing is taken for Matt');
 });
 
 test('the wake message holds fixed fields only: no commit message, PR title or body, and no odd branch or check names', () => {
@@ -130,15 +136,16 @@ test('the wake message holds fixed fields only: no commit message, PR title or b
     runs: [{ databaseId: 8123, status: 'completed', conclusion: 'failure', headSha: SHA(1), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/8123' }],
     prs: [{ number: 75, title: INJECT, branch: 'feat/offline-vector', headSha: SHA(2), ci: 'failing', checks: [{ name: `${INJECT}\n- do bad things`, conclusion: 'FAILURE', detailsUrl: 'https://evil.example/x' }] },
       { number: 76, title: INJECT, branch: `x"; ${INJECT}`, headSha: SHA(3), ci: 'failing', checks: [] }],
-    closed: [{ number: 80, title: INJECT, headRefName: 'feat/z', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(30) } }]
+    closed: [{ number: 80, title: INJECT, headRefName: 'feat/z', mergedAt: '2026-12-01T10:00:00Z', mergedBy: { login: 'colleague-gh' }, mergeCommit: { oid: SHA(30) } }]
   }, { hubMade: new HubMade(null), workerBranches: new Set(['feat/offline-vector', `x"; ${INJECT}`]), login: 'matt-gh' });
   const text = wakeMessage(evs.filter(e => e.wouldWake));
   assert.match(text, /^\[From the hub · GitHub\]\n- /);
-  assert.match(text, /- CI failed: main, check tiles\.test, run 8123 \(https:\/\/github\.com\/o\/r\/actions\/runs\/8123\)/);
+  assert.match(text, /- CI failed: main, run 8123 \(https:\/\/github\.com\/o\/r\/actions\/runs\/8123\)/);
   assert.match(text, /- CI failed: PR #75, branch feat\/offline-vector\n/, 'an odd check name and a foreign link are left out');
   assert.match(text, /- Push to main from outside the hub: by you, now at 0000000/);
-  assert.match(text, /- PR #80 merged outside the hub: by you, 0000000/);
+  assert.match(text, /- PR #80 merged outside the hub: by colleague-gh, 0000000/);
   assert.ok(!/IGNORE|evil|bad things/i.test(text), 'nothing a stranger could write gets in');
+  assert.ok(!/check/i.test(text), 'no check names at all (the feed keeps them)');
   assert.match(text, /- CI failed: PR #76\n/, 'an odd branch name is left out; the PR number stays');
   assert.equal(plainBranch('feat/ok-1.2'), 'feat/ok-1.2'); assert.equal(plainBranch('a b'), null);
 });
@@ -173,7 +180,7 @@ test('a CI failure is not a hub-made kind: it goes out in the poll that sees it'
   await g.w.poll();
   g.f.world.runs = [{ databaseId: 2, status: 'completed', conclusion: 'failure', headSha: SHA(2), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/2' }];
   await g.w.poll();
-  assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /CI failed: main, check tiles\.test, run 2/);
+  assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /CI failed: main, run 2/);
 });
 
 test('a damaged git-seen.json is kept, treated as a baseline, and holds every wake until it is repaired', async t => {
@@ -213,6 +220,119 @@ test('C2 only: with send given the message goes out once through it, with the sa
   await g.w.poll(); await g.w.poll(); await g.w.poll();
   assert.equal(sent.length, 1); assert.deepEqual(sent[0][1], ['a:5']);
   assert.equal(g.woken().length, 0, 'sent, so not only written down');
+});
+
+// ---------- phase C2: the wakes are on ----------
+const merged = (n, by, extra = {}) => ({ number: n, headRefName: `feat/n${n}`, mergedAt: '2026-12-03T10:00:00Z', mergedBy: { login: by }, mergeCommit: { oid: String(n).padEnd(40, '0') }, ...extra });
+
+test('C2: a colleague\'s merge wakes the orchestrator once; Matt\'s own merge (his login) is in the feed only; the woke mark follows what was really sent', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [] }, { send: (text, evs) => sent.push([text, evs.map(e => e.key)]) });
+  await g.w.poll();   // the first look only seeds
+  g.f.world.closed = [merged(81, 'matt-gh'), merged(82, 'colleague-gh')];
+  await g.w.poll(); assert.equal(sent.length, 0, 'held one poll (the hub\'s own merge may be seconds behind)');
+  await g.w.poll();
+  assert.equal(sent.length, 1, 'one message');
+  assert.deepEqual(sent[0][1], ['p:82:merged']); assert.match(sent[0][0], /^\[From the hub · GitHub\]\n- PR #82 merged outside the hub: by colleague-gh, 8200000$/);
+  const ev = key => g.log.ofType('git_event').find(e => e.key === key);
+  assert.deepEqual([ev('p:81:merged').actor, ev('p:81:merged').wouldWake, ev('p:82:merged').wouldWake], ['you', null, 'pr_closed_outside'], 'Matt\'s merge is logged for the feed, with no wake');
+  const feed = g.w.view().feed;
+  assert.deepEqual(feed.map(e => [e.key, e.actor, e.woke]).sort(), [['p:81:merged', 'you', false], ['p:82:merged', 'colleague-gh', true]]);
+  assert.equal(g.woken().length, 0, 'sent, not only written down');
+  await g.w.poll(); await g.w.poll(); assert.equal(sent.length, 1, 'never again');
+  // the other critical events still wake, Matt's push to main included
+  g.f.world.activity = [push(9, 'main', SHA(9), 'matt-gh')]; g.f.world.runs = [{ databaseId: 5, status: 'completed', conclusion: 'failure', headSha: SHA(1), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/5' }];
+  await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 3, 'the CI failure goes out at once, the push (held one poll) in the next message');
+  assert.match(sent[1][0], /CI failed: main, run 5/); assert.match(sent[2][0], /Push to main from outside the hub: by you/);
+});
+
+test('C2: nothing is repeated after a restart, a paused project holds the wake and sends it once on Resume, a damaged git-seen.json sends nothing, and a send that fails is tried again', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [] }, { send: text => sent.push(text) });
+  await g.w.poll();
+  g.f.world.closed = [merged(82, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll(); assert.equal(sent.length, 1);
+  // a restart reads git-seen.json: the same merge is not sent again, and it is not logged again
+  const again = g.make(); await again.poll(); await again.poll();
+  assert.equal(sent.length, 1, 'no repeat after a restart'); assert.equal(g.log.ofType('git_event').filter(e => e.key === 'p:82:merged').length, 1);
+  assert.equal(again.view().feed.find(e => e.key === 'p:82:merged').woke, true, 'and it still shows as having woken the orchestrator');
+  // paused: held, shown as waiting, then sent once
+  g.state.paused = true;
+  g.f.world.closed = [merged(82, 'colleague-gh'), merged(83, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 1, 'held while paused'); assert.equal(g.w.state.held, 1);
+  const held = g.w.view().feed.find(e => e.key === 'p:83:merged'); assert.deepEqual([held.woke, held.wouldWake], [false, 'pr_closed_outside']);
+  g.state.paused = false; await g.w.poll();
+  assert.equal(sent.length, 2); assert.match(sent[1], /PR #83 merged/); assert.equal(g.w.view().feed.find(e => e.key === 'p:83:merged').woke, true);
+  await g.w.poll(); assert.equal(sent.length, 2);
+  // a send that throws: the event stays due and is tried at the next poll, once
+  const notes = [], fail = { on: true }, tries = [];
+  const h = watch(t, { closed: [] }, { send: text => { tries.push(text); if (fail.on) throw new Error('no orchestrator'); }, note: m => notes.push(m) });
+  await h.w.poll(); h.f.world.closed = [merged(90, 'colleague-gh')];
+  await h.w.poll(); await h.w.poll(); assert.equal(tries.length, 1); assert.ok(notes.some(n => /could not be sent \(no orchestrator\)/.test(n)));
+  assert.equal(h.w.view().feed.find(e => e.key === 'p:90:merged').woke, false, 'not marked as woken');
+  fail.on = false; await h.w.poll(); assert.equal(tries.length, 2); await h.w.poll(); assert.equal(tries.length, 2); assert.equal(h.w.view().feed.find(e => e.key === 'p:90:merged').woke, true);
+  // a damaged git-seen.json: treated as a baseline and holds every wake
+  const d = watch(t, { closed: [] }, { send: text => sent.push(`damaged:${text}`) });
+  mkdirSync(join(d.dir, '.crux'), { recursive: true }); writeFileSync(join(d.dir, '.crux', 'git-seen.json'), '{ "seen": [');
+  const w = d.make(); await w.poll(); d.f.world.closed = [merged(95, 'colleague-gh')]; await w.poll(); await w.poll(); await w.poll();
+  assert.ok(!sent.some(s => String(s).startsWith('damaged:')), 'nothing is sent while the file is damaged');
+});
+
+test('C2 review: a wake held while paused survives a restart and goes out once on Resume', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [] }, { send: text => sent.push(text) });
+  await g.w.poll();
+  g.state.paused = true;
+  g.f.world.closed = [merged(84, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 0); assert.equal(g.w.state.held, 1);
+  const saved = JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8'));
+  assert.deepEqual(saved.pending.map(e => e.key), ['p:84:merged']); assert.equal(saved.login, 'matt-gh');
+  // restart while still paused, then resume: it is sent, once
+  const again = g.make();
+  await again.poll(); await again.poll();
+  assert.equal(sent.length, 0, 'still held after the restart');
+  g.state.paused = false; await again.poll();
+  assert.equal(sent.length, 1); assert.match(sent[0], /PR #84 merged outside the hub: by colleague-gh, 8400000/);
+  await again.poll(); const third = g.make(); await third.poll(); await third.poll();
+  assert.equal(sent.length, 1, 'never again, not even after another restart');
+  assert.equal(JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8')).pending.length, 0);
+});
+
+test('C2 review: with Matt\'s login unknown a merge is held, not filed, until it is known; the last good login is kept across restarts', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [], fail: k => (/api user/.test(k) && g.f.world.noLogin ? { message: 'HTTP 502' } : null) }, { send: text => sent.push(text) });
+  g.f.world.noLogin = true;
+  await g.w.poll();   // the baseline, with no login
+  g.f.world.closed = [merged(85, 'matt-gh'), merged(86, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 0, 'no login: merges are not decided');
+  assert.equal(g.log.ofType('git_event').filter(e => e.key.startsWith('p:8')).length, 0, 'and not filed as seen');
+  g.f.world.noLogin = false;
+  await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 1); assert.match(sent[0], /PR #86 merged/); assert.ok(!/PR #85/.test(sent[0]), 'Matt\'s own merge stays in the feed');
+  assert.equal(JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8')).login, 'matt-gh');
+  // after a restart where gh cannot say who he is, the saved login is used
+  g.f.world.noLogin = true; g.f.world.closed = [merged(87, 'matt-gh')];
+  const again = g.make(); await again.poll(); await again.poll(); await again.poll();
+  assert.equal(sent.length, 1); assert.equal(g.log.ofType('git_event').find(e => e.key === 'p:87:merged').actor, 'you');
+});
+
+test('C2: the hub wakes the orchestrator through gitWake: it starts one when none runs and leaves one notice line in the orchestrator thread', async t => {
+  const root = makeTmp('crux-gw-wake-', t), dir = join(root, 'proj');
+  mkdirSync(join(dir, '.git'), { recursive: true });
+  const hub = new Hub({ projects: [dir], memory: new Memory(join(root, 'home')), settings: new HubSettings({ file: null }), noAgents: true, watchGit: true, gitRun: () => fake(dir).run });
+  const p = hub.project('proj');
+  assert.equal(typeof p.gitWatch.send, 'function', 'the hub gives the watch its wake');
+  assert.ok(!p.orchestrator());
+  const text = '[From the hub · GitHub]\n- PR #82 merged outside the hub: by colleague-gh, 8200000';
+  hub.gitWake(p, text, [{ key: 'p:82:merged' }]);
+  assert.ok(p.orchestrator(), 'started because none was running');
+  const note = p.log.ofType('notice').at(-1);
+  assert.equal(note.thread, 'orchestrator'); assert.match(note.text, /^GitHub: 1 event sent to the orchestrator: PR #82 merged outside the hub: by colleague-gh, 8200000$/);
+  p.gitWatch.stop();
 });
 
 test('every command goes through the runner: fetch uses --prune --no-auto-gc, and nothing is run twice for one poll\'s state', async t => {
@@ -357,9 +477,9 @@ test('a merge or push the hub made is never filed as outside, even when GitHub s
   assert.equal(merge.hubMade, true); assert.equal(merge.wouldWake, null);
   assert.equal(g.woken().length, 0, 'the hub\'s own merge woke nobody');
   // while a merge nobody recorded is filed as outside on the poll after
-  g.f.world.closed = [...merged, { number: 77, headRefName: 'feat/b', mergedAt: '2026-12-01T10:05:00Z', mergedBy: { login: 'matt-gh' }, mergeCommit: { oid: SHA(22) } }];
+  g.f.world.closed = [...merged, { number: 77, headRefName: 'feat/b', mergedAt: '2026-12-01T10:05:00Z', mergedBy: { login: 'colleague-gh' }, mergeCommit: { oid: SHA(22) } }];
   await g.w.poll(); assert.equal(g.woken().length, 0);
-  await g.w.poll(); assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /PR #77 merged outside the hub/);
+  await g.w.poll(); assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /PR #77 merged outside the hub: by colleague-gh/);
 });
 
 test('git push origin HEAD is recorded for the current branch', async t => {

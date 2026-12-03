@@ -156,6 +156,12 @@ The orchestrator answers within the permission rules on the project's board, and
 
 **claude.ai connectors** (mail, calendar, drive) are off in every project unless you turn them on on the project's settings card, or with `{ "connectors": true }` in `.crux-hub.json`. Sending, sharing and deleting through them always comes to you.
 
+## Git and GitHub (the Git panel)
+
+The Git button opens a side panel (it holds Git or the Board, never both): pull requests, the branch graph, other branches, worktrees and GitHub activity, read with `git` and the GitHub CLI (`gh`) and never written to. Local changes show within about 5 seconds; GitHub is checked every 90 seconds, every 30 seconds for the project whose panel is open (and backs off when it cannot be reached).
+
+**What wakes the orchestrator** (one message per check at most, fixed fields only, never text written on GitHub): a failed check on main or on a worker's PR, a push to main from outside the hub (yours included), a force push to a branch a worker owns, and a PR closed from outside the hub or merged by someone other than you. Your own merge of a PR (your GitHub login, done outside the hub) only shows in the feed; so do pushes to other branches and everything else. Each event wakes at most once, ever (`<project>/.crux/git-seen.json` keeps what was sent, so a restart repeats nothing); a project that is paused holds its wakes until you resume; a git-seen.json that will not read holds every wake until it is repaired (see the settings guard). The orchestrator is started if none is running, and its thread shows one notice line per message. In the panel's activity list a bolt marks what woke it.
+
 ## Where your picks land
 
 When you pick in the hub, or the orchestrator drafts a decision, the record is written into a standing worktree at `<project>/.claude/worktrees/decisions`, on the branch `docs/decisions`, never into the project's main folder (decision 35). The hub rebuilds the Crux pages there, commits the records, and keeps one rolling pull request open, titled "Decision records (rolling)", for you to review and merge. The board reads both the main folder and this worktree, so a pick shows at once.
