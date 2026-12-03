@@ -33,7 +33,7 @@ function fake(dir, over = {}) {
     if (cmd === 'C:/Program Files/GitHub CLI/gh.exe' && world.noGh) throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
     if (/^git fetch/.test(k)) return '';
     if (/^git worktree list/.test(k)) return `worktree ${dir}\nHEAD ${SHA(1)}\nbranch refs/heads/main\n\nworktree ${dir}/.claude/worktrees/feat-x\nHEAD ${SHA(2)}\nbranch refs/heads/feat/x\n\nworktree ${dir}/.claude/worktrees/decisions\nHEAD ${SHA(3)}\nbranch refs/heads/docs/decisions\n`;
-    if (/^git status --porcelain/.test(k)) return world.status;
+    if (/^git (--no-optional-locks )?status --porcelain/.test(k)) return world.status;
     if (/^git rev-parse HEAD$/.test(k)) return `${SHA(1)}\n`;
     if (/^git rev-parse refs\/remotes\/origin\/main/.test(k)) return `${SHA(1)}\n`;
     if (/^git rev-list --left-right/.test(k)) return `0\t${world.behind}\n`;
@@ -479,7 +479,7 @@ test('opening the panel starts the fast rate at once: the backoff is forgotten a
 
 test('local changes: every 5 s a few local git reads are compared; a change rebuilds the state at once with no fetch and no gh, and tells the page once', async t => {
   const ht = handTimers(); let told = 0;
-  const g = watch(t, { status: '' }, { timers: ht, onChange: () => told++ });
+  const g = watch(t, { status: '' }, { timers: ht, onChange: () => told++, random: () => 0.5 });
   await g.w.poll(); assert.equal(told, 1, 'the first full poll tells the page');
   const checkedAt = g.w.state.checkedAt, reachedAt = g.w.state.reachedAt;
   // nobody is looking: only the two cheap reads (worktree list and refs), no status in any worktree
@@ -488,25 +488,34 @@ test('local changes: every 5 s a few local git reads are compared; a change rebu
   assert.deepEqual(u.f.calls.slice(mark).map(c => c.args[0]), ['worktree', 'for-each-ref', 'worktree', 'for-each-ref']);
   u.f.world.refs = 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\nrefs/heads/other\n'; assert.equal(await u.w.localCheck(), true, 'a ref that moved is seen at once');
   g.w.looked(); g.w.running = true; g.w.localLoop();   // the panel is open: status in every worktree too
-  assert.equal(ht.list.at(-1).ms, 5000, 'every 5 s');
+  assert.equal(ht.list.at(-1).ms, 2500, 'the first check comes at a random moment within the first 5 s');
   const calls = () => g.f.calls.length;
   assert.equal(await g.w.localCheck(), false, 'the first reading is only remembered');
   assert.equal(await g.w.localCheck(), false, 'nothing changed');
   assert.equal(told, 1);
+  // a change only in changed files: just that worktree's count, no rebuild, no more git calls than the reads themselves
   g.clock.t += 5000; const before = calls(); g.f.world.status = ' M a.js\n?? b.js\n';
   assert.equal(await g.w.localCheck(), true, 'a changed file is seen');
   const used = g.f.calls.slice(before);
-  assert.ok(used.every(c => c.cmd === 'git' && !['fetch', 'ls-remote'].includes(c.args[0])), 'only local git: no fetch, no network');
-  assert.ok(!used.some(c => c.cmd !== 'git'), 'no gh');
+  assert.deepEqual([...new Set(used.map(c => c.args.find(a => !a.startsWith('--no-optional'))))].sort(), ['for-each-ref', 'status', 'worktree'], 'only the reads: no log, no rev-parse, no rebuild, no fetch, no gh');
+  assert.ok(used.every(c => c.cmd === 'git'));
   assert.equal(g.w.state.main.dirty, 2); assert.equal(g.w.state.worktrees.find(w => w.main).dirty, 2);
-  assert.equal(g.w.state.checkedAt, checkedAt, 'checkedAt and reachedAt are about GitHub: a local rebuild leaves them'); assert.equal(g.w.state.reachedAt, reachedAt);
+  assert.equal(g.w.state.checkedAt, checkedAt, 'checkedAt and reachedAt are about GitHub: a local change leaves them'); assert.equal(g.w.state.reachedAt, reachedAt);
   assert.ok(g.w.state.localAt > checkedAt);
   assert.equal(told, 2, 'the page is told once'); assert.equal(await g.w.localCheck(), false); assert.equal(told, 2);
-  // a branch made or moved locally is seen the same way; the page is told only when what it shows is different
+  // a branch made or moved locally rebuilds the state; the page is told only when what it shows is different
   g.f.world.refs = 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\nrefs/heads/new-branch\n';
+  const b2 = calls();
   assert.equal(await g.w.localCheck(), true); assert.equal(told, 2, 'a local-only branch changes nothing the panel shows');
+  assert.ok(g.f.calls.slice(b2).every(c => c.cmd === 'git' && !['fetch', 'ls-remote'].includes(c.args[0])), 'a rebuild is local git only');
+  assert.ok(g.f.calls.slice(b2).some(c => c.args[0] === 'log'), 'it did rebuild');
+  // at most one rebuild every 15 s: a second change inside the gap waits, and is not lost
   g.f.world.refs += `refs/remotes/origin/feat/fresh\t${SHA(5)}\tAna Test\t1800000000\n`;   // (a fetch by another tool brings a new origin branch)
-  assert.equal(await g.w.localCheck(), true); assert.equal(told, 3); assert.deepEqual(g.w.state.others.map(o => o.name), ['feat/fresh']);
+  g.clock.t += 14000; assert.equal(await g.w.localCheck(), false, 'too soon after the last rebuild'); assert.equal(told, 2);
+  assert.deepEqual(g.w.state.others, [], 'the state has not been rebuilt yet');
+  g.clock.t += 2000; assert.equal(await g.w.localCheck(), true, 'after the gap the change is picked up'); assert.equal(told, 3); assert.deepEqual(g.w.state.others.map(o => o.name), ['feat/fresh']);
+  // every status read is taken without git's optional locks (an agent's index lock is never in the way)
+  assert.ok(g.f.calls.filter(c => c.args.includes('status')).every(c => c.args[0] === '--no-optional-locks' && c.args.slice(1).join(' ') === 'status --porcelain'));
   // a read that fails changes nothing and does not make a rebuild
   g.f.world.fail = k => (/^git for-each-ref/.test(k) ? { message: 'locked' } : null);
   await assert.rejects(() => g.w.localCheck()); g.f.world.fail = null; assert.equal(await g.w.localCheck(), false);
@@ -522,9 +531,8 @@ test('a local check waits for a poll in progress, and a full poll waits for a lo
   let told = 0; g.w.onChange = () => told++;
   const p = g.w.poll(); assert.equal(await g.w.localCheck(), false, 'a poll is running'); await p;
   await g.w.poll(); assert.equal(told, 1, 'a second poll with the same state does not tell the page again');
-  g.f.world.status = ' M a.js\n';
-  await g.w.localCheck(); await g.w.localCheck();   // seeds, then rebuilds
-  g.f.world.status = ' M a.js\n M b.js\n';
+  await g.w.localCheck();   // the first reading is remembered
+  g.f.world.refs = 'refs/remotes/origin/main\nrefs/heads/feat/x\nrefs/remotes/origin/docs/decisions\nrefs/heads/changed\n';
   const order = [];
   const local = g.w.localCheck().then(() => order.push('local')); await new Promise(r => setImmediate(r));
   const full = g.w.poll().then(() => order.push('full'));
@@ -553,6 +561,48 @@ test('the hub\'s own reads of the state are what keep the fast rate going; one n
   const notes2 = seen.filter(e => e.type === 'git_changed');
   assert.equal(notes2.length, 1); assert.deepEqual([notes2[0].project, !!notes2[0].logged], ['proj', false], 'a nudge for the page, not a log entry');
   w.stop();
+});
+
+test('gh saying "rate limit" or "sign in" is a backoff reason like not being reached: the other calls are skipped, it is logged once, a good poll ends it', async t => {
+  const notes = [];
+  const g = watch(t, { fail: k => (/api user/.test(k) ? { message: 'HTTP 403: API rate limit exceeded for user ID 1.' } : null) }, { note: m => notes.push(m) });
+  const before = g.f.calls.length;
+  await g.w.poll();
+  assert.equal(g.w.nextDelay(), 180000, 'backed off although the remote fetch worked');
+  assert.ok(!g.f.calls.slice(before).some(c => (c.args[0] === 'pr' || c.args[0] === 'run' || (c.args[0] === 'api' && /activity/.test(c.args[1])))), 'no more gh calls after the refusal');
+  assert.ok(g.w.state.errors.some(e => /refused the calls \(rate limit or sign-in\)/.test(e)));
+  await g.w.poll(); assert.equal(g.w.nextDelay(), 360000);
+  assert.equal(notes.filter(n => /GitHub refused gh \(gh user: HTTP 403/.test(n) && /back off/.test(n)).length, 1, 'one line when it begins');
+  g.f.world.fail = null; await g.w.poll();
+  assert.equal(g.w.nextDelay(), 90000); assert.ok(notes.some(n => /reached again/.test(n)));
+  // the sign-in kind
+  const a = watch(t, { fail: k => (/api user/.test(k) ? { message: 'To get started with GitHub CLI, please run:  gh auth login' } : null) });
+  await a.w.poll(); assert.equal(a.w.nextDelay(), 180000);
+  // a later call in the same poll hitting the limit backs off too
+  const l = watch(t, { fail: k => (/run list/.test(k) ? { message: 'HTTP 403: API rate limit exceeded' } : null) }, { note: m => notes.push(m) });
+  await l.w.poll(); assert.equal(l.w.nextDelay(), 180000); assert.ok(notes.some(n => /refused a call \(runs: HTTP 403/.test(n)));
+  // an ordinary gh failure is not a backoff
+  const o = watch(t, { fail: k => (/run list/.test(k) ? { message: 'HTTP 500 server error' } : null) });
+  await o.w.poll(); assert.equal(o.w.nextDelay(), 90000);
+});
+
+test('opening the panel while backed off is logged as clearing the backoff', async t => {
+  const notes = [], ht = handTimers();
+  const g = watch(t, { fail: () => ({ message: 'no route' }) }, { note: m => notes.push(m), timers: ht });
+  g.w.running = true; await g.w.poll();
+  g.w.looked();
+  assert.ok(notes.some(n => /panel was opened: the backoff is cleared/.test(n)));
+  assert.equal(notes.filter(n => /panel was opened/.test(n)).length, 1); g.w.looked(); assert.equal(notes.filter(n => /panel was opened/.test(n)).length, 1, 'not again while it is open');
+  // nothing is logged when there was no backoff
+  const q = watch(t, {}, { note: m => notes.push(`q:${m}`), timers: handTimers() }); q.w.running = true; q.w.looked();
+  assert.ok(!notes.some(n => n.startsWith('q:') && /backoff is cleared/.test(n)));
+});
+
+test('the 5 s check of each project starts at a random moment, then every 5 s', () => {
+  const firsts = [0, 0.2, 0.9].map(r => { const ht = handTimers(); const g = watch({ after() { } }, {}, { timers: ht, random: () => r }); g.w.running = true; g.w.localLoop(); return ht.list.at(-1).ms; });
+  assert.deepEqual(firsts, [0, 1000, 4500]);
+  const ht = handTimers(); const g = watch({ after() { } }, {}, { timers: ht, random: () => 0.3 }); g.w.running = true; g.w.localLoop(false);
+  assert.equal(ht.list.at(-1).ms, 5000);
 });
 
 // ---------- other branches (R016) ----------

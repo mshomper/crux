@@ -23,8 +23,9 @@ import { prReadiness } from './handoff-facts.mjs';
 // Decision 84 said every 90 s; Matt asked for faster (2026-12-03), so this tunes it: the project whose Git panel is open is polled every 30 s
 // (the panel's own reads keep that going for FOCUS_WINDOW_MS), every project's folders are checked locally every 5 s (no network),
 // and the others stay at 90 s.
-export const POLL_MS = 90 * 1000, FOCUS_MS = 30 * 1000, FOCUS_WINDOW_MS = 150 * 1000, LOCAL_MS = 5 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
-const NET_ERR = /^(git fetch|gh user|open PRs|closed PRs|runs|activity|ls-remote|GitHub and the remote)/;   // errors a local-only rebuild leaves as they were
+export const POLL_MS = 90 * 1000, FOCUS_MS = 30 * 1000, FOCUS_WINDOW_MS = 150 * 1000, LOCAL_MS = 5 * 1000, LOCAL_GAP_MS = 15 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
+const RATE_OR_AUTH = /rate limit|secondary rate|HTTP 40[13]|bad credentials|requires authentication|auth login|not logged in/i;   // gh errors that mean "slow down" or "sign in"
+const NET_ERR =/^(git fetch|gh user|open PRs|closed PRs|runs|activity|ls-remote|GitHub and the remote)/;   // errors a local-only rebuild leaves as they were
 const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
 const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
 const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
@@ -214,10 +215,10 @@ export function wakeMessage(events) {
 export class GitWatch {
   // run(cmd, args, cwd) -> Promise<stdout> (rejects on failure): the repo's queued runner. log: the project's EventLog.
   // isPaused(): true holds wakes. send(text, events): leave out in C1 (wakes are only written down). workerBranches(): extra branch names.
-  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, focusMs = FOCUS_MS, localMs = LOCAL_MS, onChange = null, note = null, timers = { setTimeout, clearTimeout } }) {
-    Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, focusMs, localMs, onChange, note, timers });
+  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, focusMs = FOCUS_MS, localMs = LOCAL_MS, onChange = null, note = null, random = Math.random, timers = { setTimeout, clearTimeout } }) {
+    Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, focusMs, localMs, onChange, note, random, timers });
     this.errorLine = '';
-    this.lookedAt = -Infinity; this.localTimer = null; this.localPolling = null; this.lastSig = null; this.notified = null;
+    this.lookedAt = -Infinity; this.lastLocalAt = -Infinity; this.localTimer = null; this.localPolling = null; this.lastSig = null; this.notified = null;
     this.hubMade = new HubMade(hubMadeFile, { now });
     this.seenJson = seenFile ? jsonFile(seenFile, { kind: 'object', label: 'GitHub events already seen' }) : null;
     const saved = this.seenJson?.load();
@@ -255,36 +256,59 @@ export class GitWatch {
   looked() {
     const was = this.focused(); this.lookedAt = this.now();
     if (was || !this.running || this.polling) return;
+    if (this.failures) this.say('the panel was opened: the backoff is cleared and GitHub is tried again now');
     this.failures = 0;
     if (this.timer) this.timers.clearTimeout(this.timer);
     this.timer = this.timers.setTimeout(() => this.tick(), Math.max(0, this.lastPollAt + this.focusMs - this.now()));
     this.timer.unref?.();
   }
-  localLoop() {
+  // The first look comes at a random moment within the first 5 s, so nine projects' checks do not all fall on the same second.
+  localLoop(first = true) {
     if (!this.running) return;
-    this.localTimer = this.timers.setTimeout(async () => { try { await this.localCheck(); } catch { } this.localLoop(); }, this.localMs);
+    this.localTimer = this.timers.setTimeout(async () => { try { await this.localCheck(); } catch { } this.localLoop(false); }, first ? Math.floor(this.random() * this.localMs) : this.localMs);
     this.localTimer.unref?.();
   }
-  // What the local state looks like, as two short strings: core (every worktree's HEAD and branch from the worktree list, and every ref's
-  // tip: two git reads) and status (each worktree's changed files, one read each). Status is read only while someone has this project's
-  // Git panel open, so nine projects do not run a status in every worktree every 5 s. No network. The first reading is only remembered;
-  // a later different one rebuilds the state from local git. A read that fails changes nothing.
+  // What the local state looks like: core (every worktree's HEAD and branch from the worktree list, and every ref's tip: two git reads, as
+  // one short string) and status (each worktree's changed files: path -> { hash, count }, one read each). Status is read only while someone
+  // has this project's Git panel open, so nine projects do not run a status in every worktree every 5 s; it never takes git's optional
+  // locks, so it cannot get in the way of an agent's git. No network. A read that fails changes nothing.
   async localSig() {
     const trees = String(await this.run('git', ['worktree', 'list', '--porcelain'], this.dir));
     const refs = String(await this.run('git', ['for-each-ref', '--format=%(refname) %(objectname)'], this.dir));
     const hash = parts => createHash('sha1').update(parts.join('\u0000')).digest('hex');
     let status = null;
-    if (this.focused()) { const s = []; for (const w of parseWorktrees(trees).slice(0, 20)) s.push(String(await this.run('git', ['status', '--porcelain'], w.path))); status = hash(s); }
+    if (this.focused()) {
+      status = new Map();
+      for (const w of parseWorktrees(trees).slice(0, 20)) { const out = String(await this.run('git', ['--no-optional-locks', 'status', '--porcelain'], w.path)); status.set(w.path, { hash: hash([out]), count: out.split(/\r?\n/).filter(Boolean).length }); }
+    }
     return { core: hash([trees, refs]), status };
   }
+  // The first reading is only remembered. A changed core (a commit, a checkout, a ref moved by a fetch) rebuilds the state from local git, at
+  // most once every 15 s (the change waits for the gap, it is not lost). A change only in a worktree's changed files updates just that
+  // worktree's count (no rebuild, no more git calls) and tells the page.
   async localCheck() {
     if (this.polling || this.localPolling) return false;
     const sig = await this.localSig(), was = this.lastSig;
-    this.lastSig = { core: sig.core, status: sig.status ?? was?.status ?? null };   // status is kept from the last time it was read
-    if (!was || this.polling) return false;
-    if (was.core === sig.core && (sig.status == null || was.status == null || was.status === sig.status)) return false;
-    this.localPolling = this.doPoll(true).catch(() => { }).finally(() => { this.localPolling = null; });
-    await this.localPolling;
+    if (!was) { this.lastSig = { core: sig.core, status: sig.status }; return false; }
+    if (sig.core !== was.core) {
+      if (this.now() - this.lastLocalAt < LOCAL_GAP_MS) return false;   // too soon after the last rebuild: looked at again at the next check
+      this.lastSig = { core: sig.core, status: sig.status ?? was.status };
+      this.lastLocalAt = this.now();
+      this.localPolling = this.doPoll(true).catch(() => { }).finally(() => { this.localPolling = null; });
+      await this.localPolling;
+      return true;
+    }
+    if (!sig.status) return false;
+    const changed = [...sig.status].filter(([path, s]) => was.status?.has(path) && was.status.get(path).hash !== s.hash);
+    this.lastSig = { core: sig.core, status: sig.status };
+    if (!changed.length) return false;
+    for (const [path, s] of changed) {
+      const w = (this.state.worktrees || []).find(x => samePath(x.path, path));
+      if (w) w.dirty = s.count;
+      if (w?.main && this.state.main) this.state.main.dirty = s.count;
+    }
+    this.state.localAt = this.now();
+    this.announce();
     return true;
   }
   // The page is told once when what it shows changed (a rebuild of the state, local or full): it reloads at once instead of waiting.
@@ -333,7 +357,7 @@ export class GitWatch {
     const trees = parseWorktrees(await tryStep('worktrees', () => this.run('git', ['worktree', 'list', '--porcelain'], this.dir), ''));
     const worktrees = [];
     for (const w of trees.slice(0, 20)) {
-      const dirty = await tryStep(`status ${w.branch || 'detached'}`, async () => (await this.run('git', ['status', '--porcelain'], w.path)).split(/\r?\n/).filter(Boolean).length, null);
+      const dirty = await tryStep(`status ${w.branch || 'detached'}`, async () => (await this.run('git', ['--no-optional-locks', 'status', '--porcelain'], w.path)).split(/\r?\n/).filter(Boolean).length, null);
       const isMain = samePath(w.path, this.dir);
       // Commits that exist only in this worktree's branch: against its own branch on GitHub, else against origin/main.
       const unpushed = isMain || !w.branch ? null : await tryStep(`unpushed ${w.branch}`, async () => {
@@ -360,12 +384,15 @@ export class GitWatch {
       st.gh.login = login || null;
       // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
       // timeout) and the next poll is later (see nextDelay).
-      down = !fetched && !reached;
+      // GitHub answering "rate limit" or "sign in" counts like not being reached: back off, and skip the other calls.
+      const refused = errors.find(e => /^gh user: /.test(e) && RATE_OR_AUTH.test(e));
+      down = (!fetched && !reached) || !!refused;
       const wasDown = this.failures > 0;
       this.failures = down ? this.failures + 1 : 0;
-      if (down && !wasDown) this.say(`GitHub and the remote were not reached; the next checks back off (${Math.round(this.nextDelay() / 1000)} s)`);
+      const why = refused ? `GitHub refused gh (${refused.slice(0, 120)})` : 'GitHub and the remote were not reached';
+      if (down && !wasDown) this.say(`${why}; the next checks back off (${Math.round(this.nextDelay() / 1000)} s)`);
       else if (!down && wasDown) this.say('GitHub reached again; back to the normal rate');
-      if (down) errors.push('GitHub and the remote were not reached, so the rest of this poll was skipped');
+      if (down) errors.push(`${refused ? 'GitHub refused the calls (rate limit or sign-in)' : 'GitHub and the remote were not reached'}, so the rest of this poll was skipped`);
       prsRaw = down ? null : await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
     }
     const prs = (prsRaw || st.prs.map(p => ({ ...p, headRefName: p.branch, headRefOid: p.headSha, statusCheckRollup: p.checks, author: { login: p.author } }))).map(p => ({
@@ -379,6 +406,9 @@ export class GitWatch {
       activity = down ? [] : await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
       if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
       if (prsRaw || closed.length || runs.length) reached = true;
+      // The limit can also be hit by a later call in the same poll: that is a backoff reason too.
+      const late = !down && errors.find(e => /^(open PRs|closed PRs|runs|activity): /.test(e) && RATE_OR_AUTH.test(e));
+      if (late) { if (!this.failures) this.say(`GitHub refused a call (${late.slice(0, 120)}); the next checks back off`); this.failures += 1; }
     }
     // 4. the graph
     let others = null, tips = null;
