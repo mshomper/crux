@@ -279,7 +279,7 @@ export function activityHTML(state, { shown = 7, now = Date.now() } = {}) {
 }
 
 // ---------- the panel ----------
-const POLL_OPEN_MS = 30000, SEARCH_WAIT_MS = 350;
+const POLL_OPEN_MS = 60000, SEARCH_WAIT_MS = 350;   // the slow fallback while open; the hub nudges the page ("git_changed") when something changed
 export class GitPanel {
   // root: the #git aside. project(): the current project object ({ name }). agents(): its agents. cards(): its open question cards.
   // get(path) / post(path, body) -> json. answer(cardId, index, text), openThread(). toast(msg). now(): the clock.
@@ -378,6 +378,15 @@ export class GitPanel {
     this.load();
     if (!this.pollTimer) this.pollTimer = this.timers.setInterval(() => this.load(), POLL_OPEN_MS);
     if (!this.tickTimer) this.tickTimer = this.timers.setInterval(() => this.renderMainLine(), 1000);
+  }
+  // The hub says something changed in this project's git state: read it again now (one read at a time; a note that comes meanwhile
+  // asks for one more). Only an open panel on that project does anything.
+  async changed(project) {
+    if (!this.pollTimer || !project || project !== this.name()) return;
+    if (this.reloading) { this.reloadAgain = true; return; }
+    this.reloading = true;
+    try { do { this.reloadAgain = false; await this.load(); } while (this.reloadAgain && this.pollTimer); }
+    finally { this.reloading = false; }
   }
   async load({ refresh = false } = {}) {
     const name = this.name(); if (!name) return;

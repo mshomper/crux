@@ -243,6 +243,7 @@ function connect() {
     // A restarted hub may not answer the state read at once: try once more a moment later.
     if (step === 'resync') { load().catch(() => setTimeout(() => load().catch(() => { }), 2500)); return; }
     if (ev.type === 'project_patch') { applyPatch(ev.project, ev.patch); return; }
+    if (ev.type === 'git_changed') { gitPanel?.changed(ev.project); return; }   // the open Git panel reloads at once
     // Plan numbers belong to the hub, not a project: the live copy (no project) and the logged one both land here.
     if (ev.type === 'plan_usage') { if (!ev.logged) usageUI.setPlan(ev); return; }
     // Voice (decision 61 A): the helper's state and setup progress, hub-wide. Whether this device may set up stays.

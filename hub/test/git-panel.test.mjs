@@ -205,7 +205,7 @@ test('opening loads the state and starts polling; closing stops; a refusal is sh
   const { gp, p, calls, timers } = panel();
   gp.opened(true); await new Promise(r => setTimeout(r, 5));
   assert.deepEqual(calls.get, ['/api/git/proj']);
-  assert.deepEqual(timers.set, [30000, 1000]);
+  assert.deepEqual(timers.set, [60000, 1000], 'a slow fallback poll; the hub nudges the page when something changed');
   assert.match(p.els['git-body'].innerHTML, /Pull requests/); assert.match(p.els['git-body'].innerHTML, /GitHub activity/);
   assert.equal(p.els['git-project'].textContent, 'proj');
   assert.match(p.els['git-mainline'].innerHTML, /clean/);
@@ -569,6 +569,32 @@ test('A to B to A: nothing started for A is shown after a trip through B; the co
   // a project change seen by a click (no poll yet) resets the view too
   gp.query = 'zz'; gp.results = { commits: [] }; name = 'c'; await p.click('sec', {}, { sec: 'wt' });
   assert.equal(gp.query, ''); assert.equal(gp.loadedFor, 'c');
+});
+
+// ---------- the page reloads when the hub says the git state changed ----------
+test('a "git state changed" note reloads the open panel at once, one read at a time; other projects, a closed panel and the app\'s own wiring', async () => {
+  let release; const gate = () => new Promise(r => { release = r; });
+  let slow = false;
+  const { gp, p, calls } = panel({ route: path => (slow && path === '/api/git/proj' ? gate().then(() => undefined) : undefined) });
+  await gp.changed('proj'); assert.equal(calls.get.length, 0, 'a closed panel does nothing');
+  gp.opened(true); await new Promise(r => setTimeout(r, 5));
+  const reads = () => calls.get.filter(c => c === '/api/git/proj').length;
+  const base = reads();
+  await gp.changed('proj'); assert.equal(reads(), base + 1, 'read again at once');
+  await gp.changed('other'); await gp.changed(''); await gp.changed(undefined); assert.equal(reads(), base + 1, 'another project\'s note does nothing');
+  // notes that arrive while a read is on its way ask for one more read, not one each
+  slow = true;
+  const first = gp.changed('proj'); await new Promise(r => setTimeout(r, 2));
+  gp.changed('proj'); gp.changed('proj'); gp.changed('proj');
+  assert.equal(reads(), base + 2, 'one read is on its way');
+  slow = false; release(); await first;
+  assert.equal(reads(), base + 3, 'and exactly one more after it');
+  gp.opened(false); await gp.changed('proj'); assert.equal(reads(), base + 3, 'closed again: nothing');
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(app, /ev\.type === 'git_changed'\) \{ gitPanel\?\.changed\(ev\.project\); return; \}/);
+  const server = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  assert.match(server, /ev\.type !== 'git_changed'/, 'a nudge is not kept for resuming pages');
+  assert.match(server, /'GET \/api\/git': \(\{ project \}\) => hub\.gitView\(project, true\)/, 'the page\'s read is what says someone is looking');
 });
 
 // ---------- other branches ----------

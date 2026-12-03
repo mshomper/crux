@@ -235,7 +235,7 @@ function broadcast(obj, { keep = true } = {}) {
   if (keep) { streamKept.push({ n, line }); if (streamKept.length > STREAM_KEPT) streamFloor = streamKept.shift().n; }
   for (const res of clients) res.write(line);
 }
-hub.on(ev => broadcast(ev, { keep: ev.type !== 'activity' }));
+hub.on(ev => broadcast(ev, { keep: ev.type !== 'activity' && ev.type !== 'git_changed' }));   // git_changed is a nudge: a page that missed it has its slow poll
 // After a change, the page gets a small patch of the project's parts that changed (lib/feed.mjs), a moment later, once
 // for a burst of events. Conversation-only and telemetry events change nothing the patch carries.
 const NO_PATCH = new Set(['usage', 'plan_usage', 'agent_busy', 'check_shadow', 'permission_answer', 'notice', 'notice_routed', 'approval_delivered', 'visual', 'activity', 'agent_state']);
@@ -296,7 +296,7 @@ const routes = {
   'GET /api/entry': ({ project, id }) => hub.entryBody(project, id),
   // The git watch (plan Phase C1): the state and the feed for the first load, and Refresh (at most once per 15 s; a paired device, like
   // any change). The feed comes from here, not from the page's event stream.
-  'GET /api/git': ({ project }) => hub.gitView(project),
+  'GET /api/git': ({ project }) => hub.gitView(project, true),
   'POST /api/git/refresh': ({ project }) => hub.gitRefresh(project),
   'GET /api/git/log': ({ project, skip, key }) => hub.gitLog(project, skip, key),   // the next page of the graph (?skip=N)
   'GET /api/git/branch': ({ project, name, skip }) => hub.gitBranch(project, name, skip),   // a page of one other branch's commits (?name=...&skip=N)

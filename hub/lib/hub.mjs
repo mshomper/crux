@@ -316,8 +316,10 @@ export class Hub {
     p.gitWatch?.recordToolResult({ agent: agent.name, command: info.command, ok: info.ok, cwd: info.cwd }).catch(() => { });
   }
   // GET /api/git/<project> and its Refresh. A project that is not a git repo (or a test hub) answers with a plain "not watching".
-  gitView(name) {
+  // looking: true for the page's own reads: someone has the panel open, so this project's GitHub polls run at the fast rate.
+  gitView(name, looking = false) {
     const p = this.project(String(name || ''));
+    if (looking) p.gitWatch?.looked();
     return p.gitWatch ? p.gitWatch.view() : { project: p.name, watching: false, feed: [], errors: [], note: this.watchesGit ? 'This project is not a git repository.' : 'The git watch is off on a test hub.' };
   }
   // The files one commit changed, and its patch (the panel's click on a commit, and Show diff).
@@ -329,6 +331,7 @@ export class Hub {
   gitDiff(name, sha) { const w = this.project(String(name || '')).gitWatch; if (!w) throw new Error('Git is not watched for this project.'); return w.diffText(sha); }
   async gitRefresh(name) {
     const p = this.project(String(name || ''));
+    p.gitWatch?.looked();
     return p.gitWatch ? p.gitWatch.refresh() : this.gitView(name);
   }
 
@@ -349,7 +352,8 @@ export class Hub {
     p.desk.notice = text => this.notice(p, 'orchestrator', text);
     if (this.noAgents) p.desk.local = true;   // a test hub never pushes decision records to the real GitHub
     if (this.watchesGit && p.desk.usable()) {
-      p.gitWatch = new GitWatch({ dir: p.dir, name: p.name, log: p.log, run: (this.gitRun || queuedRunner)(p.dir), isPaused: () => this.isPaused(p), seenFile: seenFileOf(p.dir), hubMadeFile: hubMadeFileOf(p.dir) });
+      p.gitWatch = new GitWatch({ dir: p.dir, name: p.name, log: p.log, run: (this.gitRun || queuedRunner)(p.dir), isPaused: () => this.isPaused(p), seenFile: seenFileOf(p.dir), hubMadeFile: hubMadeFileOf(p.dir),
+        onChange: () => this.emit({ type: 'git_changed', project: p.name }), note: this.noAgents ? null : m => console.warn(m) });   // an open Git panel reloads at once (not logged)
       const t = setTimeout(() => p.gitWatch.start(), 3000);   // after the hub is up; the first poll is not part of start-up
       t.unref?.();
     }
