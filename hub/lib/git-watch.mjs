@@ -20,7 +20,11 @@ import { createHash } from 'node:crypto';
 import { jsonFile } from './safe-json.mjs';
 import { prReadiness } from './handoff-facts.mjs';
 
-export const POLL_MS = 90 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
+// Decision 84 said every 90 s; Matt asked for faster (2026-12-03), so this tunes it: the project whose Git panel is open is polled every 30 s
+// (the panel's own reads keep that going for FOCUS_WINDOW_MS), every project's folders are checked locally every 5 s (no network),
+// and the others stay at 90 s.
+export const POLL_MS = 90 * 1000, FOCUS_MS = 30 * 1000, FOCUS_WINDOW_MS = 150 * 1000, LOCAL_MS = 5 * 1000, REFRESH_GAP_MS = 15 * 1000, BACKOFF_MAX_MS = 10 * 60 * 1000;
+const NET_ERR = /^(git fetch|gh user|open PRs|closed PRs|runs|activity|ls-remote|GitHub and the remote)/;   // errors a local-only rebuild leaves as they were
 const SETTLED = 'baseline:settled';   // kept among the seen keys once a first complete look is done, so git-seen.json is never empty
 const HOLD_KINDS = new Set(['push', 'force_push', 'pr_merged', 'pr_closed']);   // the hub's own may still be on its way (its tool result)
 const GH = ['gh', 'C:/Program Files/GitHub CLI/gh.exe'];
@@ -210,8 +214,10 @@ export function wakeMessage(events) {
 export class GitWatch {
   // run(cmd, args, cwd) -> Promise<stdout> (rejects on failure): the repo's queued runner. log: the project's EventLog.
   // isPaused(): true holds wakes. send(text, events): leave out in C1 (wakes are only written down). workerBranches(): extra branch names.
-  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, timers = { setTimeout, clearTimeout } }) {
-    Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, timers });
+  constructor({ dir, name, run, log, isPaused = () => false, send = null, seenFile = null, hubMadeFile = null, now = () => Date.now(), intervalMs = POLL_MS, focusMs = FOCUS_MS, localMs = LOCAL_MS, onChange = null, note = null, timers = { setTimeout, clearTimeout } }) {
+    Object.assign(this, { dir, name, run, log, isPaused, send, now, intervalMs, focusMs, localMs, onChange, note, timers });
+    this.errorLine = '';
+    this.lookedAt = -Infinity; this.localTimer = null; this.localPolling = null; this.lastSig = null; this.notified = null;
     this.hubMade = new HubMade(hubMadeFile, { now });
     this.seenJson = seenFile ? jsonFile(seenFile, { kind: 'object', label: 'GitHub events already seen' }) : null;
     const saved = this.seenJson?.load();
@@ -226,9 +232,11 @@ export class GitWatch {
     this.held1 = new Map();                    // key -> event: a push or merge not yet matched to the hub's own, held one poll (see take)
   }
 
-  // Polls every 90 s; while neither git nor GitHub can be reached it backs off (180 s, 360 s, ... at most 10 minutes) and is back to 90 s
-  // after the first good poll. Each poll schedules the next, so a slow one never overlaps itself.
-  start() { if (!this.running) { this.running = true; this.tick(); } }
+  // GitHub: polled every 90 s, or every 30 s while this project's Git panel is open (the panel's reads call looked()); while neither git
+  // nor GitHub can be reached it backs off (180 s, 360 s, ... at most 10 minutes) and is back to the normal rate after the first good
+  // poll, and at once when the panel opens. Each poll schedules the next, so a slow one never overlaps itself.
+  // Local changes: every 5 s a few cheap git reads (no network) are compared with the last ones; a difference rebuilds the state at once.
+  start() { if (!this.running) { this.running = true; this.tick(); this.localLoop(); } }
   tick() {
     return this.poll().catch(() => { }).finally(() => {
       if (!this.running) return;
@@ -236,8 +244,59 @@ export class GitWatch {
       this.timer.unref?.();
     });
   }
-  nextDelay() { return this.failures ? Math.min(this.intervalMs * 2 ** this.failures, BACKOFF_MAX_MS) : this.intervalMs; }
-  stop() { this.running = false; if (this.timer) { this.timers.clearTimeout(this.timer); this.timer = null; } }
+  // One line in the hub's log when something changes in how the watch is doing (backoff begins or ends, the set of failed git and gh calls
+  // changes), so a panel that felt stuck can be explained afterwards. Nothing is written while it stays the same.
+  say(text) { try { this.note?.(`git watch (${this.name}): ${text}`); } catch { } }
+  focused() { return this.now() - this.lookedAt < FOCUS_WINDOW_MS; }
+  nextDelay() { return this.failures ? Math.min(this.intervalMs * 2 ** this.failures, BACKOFF_MAX_MS) : this.focused() ? this.focusMs : this.intervalMs; }
+  stop() { this.running = false; for (const k of ['timer', 'localTimer']) if (this[k]) { this.timers.clearTimeout(this[k]); this[k] = null; } }
+  // The Git panel read the state: someone is looking. When it was not looked at before (the panel just opened), the fast rate starts
+  // now: a failed-poll backoff is forgotten and the next poll comes at the fast gap after the last one (at once if it is older).
+  looked() {
+    const was = this.focused(); this.lookedAt = this.now();
+    if (was || !this.running || this.polling) return;
+    this.failures = 0;
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = this.timers.setTimeout(() => this.tick(), Math.max(0, this.lastPollAt + this.focusMs - this.now()));
+    this.timer.unref?.();
+  }
+  localLoop() {
+    if (!this.running) return;
+    this.localTimer = this.timers.setTimeout(async () => { try { await this.localCheck(); } catch { } this.localLoop(); }, this.localMs);
+    this.localTimer.unref?.();
+  }
+  // What the local state looks like, as two short strings: core (every worktree's HEAD and branch from the worktree list, and every ref's
+  // tip: two git reads) and status (each worktree's changed files, one read each). Status is read only while someone has this project's
+  // Git panel open, so nine projects do not run a status in every worktree every 5 s. No network. The first reading is only remembered;
+  // a later different one rebuilds the state from local git. A read that fails changes nothing.
+  async localSig() {
+    const trees = String(await this.run('git', ['worktree', 'list', '--porcelain'], this.dir));
+    const refs = String(await this.run('git', ['for-each-ref', '--format=%(refname) %(objectname)'], this.dir));
+    const hash = parts => createHash('sha1').update(parts.join('\u0000')).digest('hex');
+    let status = null;
+    if (this.focused()) { const s = []; for (const w of parseWorktrees(trees).slice(0, 20)) s.push(String(await this.run('git', ['status', '--porcelain'], w.path))); status = hash(s); }
+    return { core: hash([trees, refs]), status };
+  }
+  async localCheck() {
+    if (this.polling || this.localPolling) return false;
+    const sig = await this.localSig(), was = this.lastSig;
+    this.lastSig = { core: sig.core, status: sig.status ?? was?.status ?? null };   // status is kept from the last time it was read
+    if (!was || this.polling) return false;
+    if (was.core === sig.core && (sig.status == null || was.status == null || was.status === sig.status)) return false;
+    this.localPolling = this.doPoll(true).catch(() => { }).finally(() => { this.localPolling = null; });
+    await this.localPolling;
+    return true;
+  }
+  // The page is told once when what it shows changed (a rebuild of the state, local or full): it reloads at once instead of waiting.
+  announce() {
+    const st = this.state, g = st.graph || [];
+    const line = (st.errors || []).join('; ');
+    if (line !== this.errorLine) { this.errorLine = line; this.say(line ? `failed: ${line}` : 'all calls work again'); }
+    const sig = createHash('sha1').update(JSON.stringify([st.main, st.worktrees, st.prs, st.runs, st.others, st.othersMore, st.errors, g.length, g[0]?.sha, g.at(-1)?.sha, this.log.ofType('git_event').length])).digest('hex');
+    if (sig === this.notified) return;
+    this.notified = sig;
+    try { this.onChange?.(); } catch { }
+  }
 
   // Refresh: at most once per 15 s; a poll already running is the answer.
   refresh() {
@@ -258,17 +317,18 @@ export class GitWatch {
 
   poll() {
     if (this.polling) return this.polling;
-    this.polling = this.doPoll().finally(() => { this.polling = null; });
+    this.polling = Promise.resolve(this.localPolling).then(() => this.doPoll()).finally(() => { this.polling = null; });   // a local rebuild in progress finishes first
     return this.polling;
   }
 
-  async doPoll() {
-    this.lastPollAt = this.now();
+  // local: only the local git steps (no fetch, no gh); the PRs, runs and events stay as the last full poll left them.
+  async doPoll(local = false) {
+    if (!local) this.lastPollAt = this.now();
     const errors = [], st = this.state;
     const good = new Set();   // the steps that worked, by label
     const tryStep = async (label, fn, dflt) => { try { const v = await fn(); good.add(label); return v; } catch (e) { errors.push(`${label}: ${first(e)}`); return dflt; } };
     // 1. fetch (the hub's own call; --no-auto-gc so a poll never starts a repack)
-    const fetched = await tryStep('git fetch', async () => { await this.run('git', ['fetch', '--prune', '--no-auto-gc', 'origin'], this.dir); return true; }, false);
+    const fetched = local ? !!st.fetched : await tryStep('git fetch', async () => { await this.run('git', ['fetch', '--prune', '--no-auto-gc', 'origin'], this.dir); return true; }, false);
     // 2. local state: worktrees, the main folder, branches
     const trees = parseWorktrees(await tryStep('worktrees', () => this.run('git', ['worktree', 'list', '--porcelain'], this.dir), ''));
     const worktrees = [];
@@ -294,25 +354,32 @@ export class GitWatch {
     // The repo's own git user: commit authors that carry this name are "You" in the panel (unset is fine, nothing to report).
     try { st.gitUser = (await this.run('git', ['config', 'user.name'], this.dir)).trim() || null; } catch { st.gitUser = st.gitUser || null; }
     // 3. GitHub: sign-in, open PRs with checks, closed PRs, runs, activity
-    let reached = false;
-    const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
-    st.gh.login = login || null;
-    // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
-    // timeout) and the next poll is later (see nextDelay).
-    const down = !fetched && !reached;
-    this.failures = down ? this.failures + 1 : 0;
-    if (down) errors.push('GitHub and the remote were not reached, so the rest of this poll was skipped');
-    const prsRaw = down ? null : await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
+    let reached = false, down = false, prsRaw = null, closed = [], runs = st.runs || [], activity = [];
+    if (!local) {
+      const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
+      st.gh.login = login || null;
+      // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
+      // timeout) and the next poll is later (see nextDelay).
+      down = !fetched && !reached;
+      const wasDown = this.failures > 0;
+      this.failures = down ? this.failures + 1 : 0;
+      if (down && !wasDown) this.say(`GitHub and the remote were not reached; the next checks back off (${Math.round(this.nextDelay() / 1000)} s)`);
+      else if (!down && wasDown) this.say('GitHub reached again; back to the normal rate');
+      if (down) errors.push('GitHub and the remote were not reached, so the rest of this poll was skipped');
+      prsRaw = down ? null : await tryStep('open PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,headRefOid,isDraft,author,mergeable,statusCheckRollup']) || '[]'), null);
+    }
     const prs = (prsRaw || st.prs.map(p => ({ ...p, headRefName: p.branch, headRefOid: p.headSha, statusCheckRollup: p.checks, author: { login: p.author } }))).map(p => ({
       number: p.number, title: String(p.title || ''), branch: p.headRefName, headSha: p.headRefOid || null, draft: !!p.isDraft, author: p.author?.login || null, mergeable: p.mergeable || null,
       checks: (p.statusCheckRollup || []).map(c => ({ name: c.name || c.context || '', status: c.status || '', conclusion: c.conclusion || '', state: c.state || '', detailsUrl: c.detailsUrl || c.targetUrl || '' })),
       ci: rollup(p.statusCheckRollup)
     }));
-    const closed = down ? [] : await tryStep('closed PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'closed', '--limit', '10', '--json', 'number,headRefName,mergedAt,mergedBy,closedAt,mergeCommit']) || '[]'), []);
-    const runs = down ? [] : await tryStep('runs', async () => JSON.parse(await this.gh(['run', 'list', '--branch', 'main', '--limit', '5', '--json', 'databaseId,status,conclusion,headSha,name,url']) || '[]'), []);
-    let activity = down ? [] : await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
-    if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
-    if (prsRaw || closed.length || runs.length) reached = true;
+    if (!local) {
+      closed = down ? [] : await tryStep('closed PRs', async () => JSON.parse(await this.gh(['pr', 'list', '--state', 'closed', '--limit', '10', '--json', 'number,headRefName,mergedAt,mergedBy,closedAt,mergeCommit']) || '[]'), []);
+      runs = down ? [] : await tryStep('runs', async () => JSON.parse(await this.gh(['run', 'list', '--branch', 'main', '--limit', '5', '--json', 'databaseId,status,conclusion,headSha,name,url']) || '[]'), []);
+      activity = down ? [] : await tryStep('activity', async () => { const a = JSON.parse(await this.gh(['api', 'repos/{owner}/{repo}/activity?per_page=30']) || '[]'); return Array.isArray(a) ? a : []; }, null);
+      if (activity === null && !down) activity = await this.refsActivity(tryStep);   // fallback: compare the remote's branches with the last poll
+      if (prsRaw || closed.length || runs.length) reached = true;
+    }
     // 4. the graph
     let others = null, tips = null;
     const graph = await tryStep('graph', async () => {
@@ -331,12 +398,18 @@ export class GitWatch {
     if (others) { st.others = others; await tryStep('other branches', () => this.watchOthers(others, tips, st, fetched)); }
     // 5. events
     const workerBranches = new Set([...worktrees.filter(w => w.mine && w.branch && !w.branch.startsWith('(')).map(w => w.branch), ...this.hubMade.branches()]);
+    if (local) {   // only the local part is new: checkedAt and reachedAt (about GitHub) and the GitHub errors stay as the last full poll left them
+      Object.assign(st, { localAt: this.now(), errors: [...(st.errors || []).filter(e => NET_ERR.test(e)), ...errors], main, worktrees, prs, graph });
+      this.announce();
+      return this.view();
+    }
     const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
     Object.assign(st, { checkedAt: this.now(), errors, main, worktrees, prs, runs, graph, ...(reached || fetched ? { reachedAt: this.now() } : {}), fetched });
     // A first look counts as done only when the activity, the runs and the closed PRs were all really read: a poll made offline
     // cannot be the baseline, or a later poll would file all the old events as news.
     const complete = !down && good.has('closed PRs') && good.has('runs') && (good.has('activity') || good.has('ls-remote'));
     this.take(events, complete);
+    this.announce();
     return this.view();
   }
 
