@@ -191,7 +191,11 @@ export function classify(raw, { hubMade, workerBranches = new Set(), login = nul
     const kind = merged ? 'pr_merged' : 'pr_closed';
     const mc = plainSha(c.mergeCommit?.oid);
     const mine = !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null);
-    out.push({ key: `p:${number}:${merged ? 'merged' : 'closed'}`, kind, ref: plainBranch(c.headRefName), pr: number, actor: actor(merged ? c.mergedBy : null), hubMade: mine, sha: short(mc), run: null, at: c.mergedAt || c.closedAt || null, wouldWake: mine ? null : 'pr_closed_outside',
+    // Matt's own merge (his GitHub login) outside the hub goes to the feed only (his call, 2026-12-03); a colleague's merge or close wakes. Agents
+    // share his login, so the hub's own merges are told apart by the recorded PR number and merge commit (mine), not by the login.
+    // A close names no one (gh gives no closer), so a close always counts as someone else's.
+    const who = actor(merged ? c.mergedBy : null);
+    out.push({ key: `p:${number}:${merged ? 'merged' : 'closed'}`, kind, ref: plainBranch(c.headRefName), pr: number, actor: who, hubMade: mine, sha: short(mc), run: null, at: c.mergedAt || c.closedAt || null, wouldWake: mine || who === 'you' ? null : 'pr_closed_outside',
       recheck: () => !!hubMade?.pr(merged ? 'merge' : 'close', number, merged ? mc : null) });
   }
   return out;
@@ -511,9 +515,10 @@ export class GitWatch {
     if (due.length && !this.isPaused() && !this.seenJson?.damaged) {
       const text = wakeMessage(due);
       if (text) {
-        if (this.send) this.send(text, due);   // C2 only: C1 never sends
-        else this.log.append('git_would_wake', { keys: due.map(e => e.key), text });
-        for (const e of due) { this.sent.add(e.key); this.pending.delete(e.key); }
+        let sentOk = true;
+        if (this.send) { try { this.send(text, due); } catch (e) { sentOk = false; this.say(`the wake message could not be sent (${first(e)}); it is tried again at the next poll`); } }   // C2: the orchestrator is woken
+        else this.log.append('git_would_wake', { keys: due.map(e => e.key), text });   // no send given: only written down
+        if (sentOk) for (const e of due) { this.sent.add(e.key); this.pending.delete(e.key); }
       }
     } else if (due.length) this.state.held = due.length;
     if (!due.length || !this.isPaused()) delete this.state.held;
@@ -641,7 +646,9 @@ export class GitWatch {
     // One push, one line: where an other-branch line covers a push (same branch, same tip), GitHub's generic push line and the
     // ls-remote fallback's "Someone pushed" for it are left out of the feed (they stay in the log).
     const all = this.log.ofType('git_event'), covered = new Set(all.filter(e => e.kind === 'other_push').map(e => `${e.ref}:${e.sha}`));
-    const feed = all.filter(e => !(e.kind === 'push' && covered.has(`${e.ref}:${e.sha}`))).slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, count }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke, wouldWake, ts, ...(count ? { count } : {}) }));
+    // woke: the wake message for this event was really sent (kept in the sent set, which survives a restart); wouldWake without woke is
+    // an event still held (paused, or the file damaged) or from before wakes were on.
+    const feed = all.filter(e => !(e.kind === 'push' && covered.has(`${e.ref}:${e.sha}`))).slice(-FEED_SHOWN).reverse().map(({ key, kind, ref, pr, actor, hubMade, sha, run, at, wouldWake, ts, count, seeded }) => ({ key, kind, ref, pr, actor, hubMade, sha, run, at, woke: this.sent.has(key), wouldWake, ts, ...(count ? { count } : {}), ...(seeded ? { seeded: true } : {}) }));
     // Merge-readiness per open PR, from the newest worker summary that names it (handoff-facts), and who owns each branch (the agent
     // whose push the hub saw): the page colours lanes and authors with it.
     const summaries = this.log.ofType('summary');

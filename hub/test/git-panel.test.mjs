@@ -32,8 +32,8 @@ const STATE = { project: 'proj', checkedAt: NOW - 40000, reachedAt: NOW - 40000,
     { number: 75, title: 'Offline maps', branch: 'feat/offline-vector', headSha: SHA(7), draft: true, author: 'matt-gh', mergeable: 'CONFLICTING', ci: 'failing', checks: [], ready: 'no worker summary names it' }],
   runs: [], graph: GRAPH,
   worktrees: [{ path: 'C:/p', branch: 'main', main: true, mine: false, dirty: 0 }, { path: 'C:/p/.claude/worktrees/elevation', branch: 'feat/elevation', main: false, mine: true, dirty: 3, unpushed: 2 }, { path: 'C:/p/.claude/worktrees/decisions', branch: 'docs/decisions', main: false, mine: false, dirty: 0, unpushed: 0 }],
-  feed: [{ key: 'a:1', kind: 'push', ref: 'main', actor: 'you', hubMade: false, sha: 'abc1234', wouldWake: 'push_to_main_outside', at: '2026-12-01T11:30:00' },
-    { key: 'r:2', kind: 'ci_failed', ref: 'main', pr: null, run: 8123, wouldWake: 'ci_failed_main', at: '2026-12-01T11:00:00' },
+  feed: [{ key: 'a:1', kind: 'push', ref: 'main', actor: 'you', hubMade: false, sha: 'abc1234', wouldWake: 'push_to_main_outside', woke: true, at: '2026-12-01T11:30:00' },
+    { key: 'r:2', kind: 'ci_failed', ref: 'main', pr: null, run: 8123, wouldWake: 'ci_failed_main', woke: true, at: '2026-12-01T11:00:00' },
     { key: 'a:3', kind: 'push', ref: 'feat/elevation', actor: 'matt-gh', hubMade: true, sha: 'def5678', wouldWake: null, at: '2026-12-01T10:00:00' }] };
 
 // ---------- small things ----------
@@ -159,14 +159,20 @@ test('the feed: fixed words, who did it, a bolt only on what would wake, none on
   assert.deepEqual([b.who, b.cls, b.wake], ['CI', 'gp-fail', true]); assert.match(b.html, /failed on main · run 8123/);
   assert.deepEqual([c.who, c.wake], ['elevation', false], 'the hub\'s own push is named by its agent');
   assert.equal(l({ kind: 'push', ref: 'main', actor: 'x', wouldWake: 'push_to_main_outside', seeded: true }).wake, false);
+  // a bolt for what really woke it; an event that would wake but has not (a paused project) is "waiting"; Matt's own merge has neither
+  const held = l({ kind: 'pr_merged', pr: 83, ref: 'feat/b', actor: 'colleague-gh', wouldWake: 'pr_closed_outside', woke: false });
+  assert.deepEqual([held.wake, held.held], [false, true]);
+  assert.deepEqual([l({ kind: 'pr_merged', pr: 81, ref: 'feat/a', actor: 'you', wouldWake: null, woke: false }).wake, l({ kind: 'pr_merged', pr: 81, ref: 'feat/a', actor: 'you', wouldWake: null }).held], [false, false]);
+  assert.match(activityHTML({ feed: [{ kind: 'pr_merged', pr: 83, ref: 'feat/b', actor: 'colleague-gh', wouldWake: 'pr_closed_outside', woke: false, key: 'k' }] }), /waiting to wake the orchestrator/);
+  assert.doesNotMatch(activityHTML({ feed: [{ kind: 'pr_merged', pr: 81, ref: 'feat/a', actor: 'you', key: 'k2' }] }), /orchestrator/);
   assert.match(l({ kind: 'pr_merged', pr: 72, ref: 'feat/a', sha: 'abc1234', actor: 'you' }).html, /merged <b>#72<\/b>/);
   assert.match(l({ kind: 'ci_failed', pr: 75, ref: 'feat/x', run: 5 }).html, /failed on <b>#75<\/b>/);
   assert.equal(l({ kind: 'weird<script>' }).html, 'weird&lt;script&gt;');
   const html = activityHTML(STATE, { shown: 2, now: NOW });
-  assert.equal((html.match(/class="gp-ev"/g) || []).length, 2); assert.match(html, /Show older/); assert.match(html, /would wake the orchestrator/);
+  assert.equal((html.match(/class="gp-ev"/g) || []).length, 2); assert.match(html, /Show older/); assert.match(html, /woke the orchestrator/);
   assert.doesNotMatch(activityHTML(STATE, { shown: 7, now: NOW }), /Show older/);
   assert.match(activityHTML({ feed: [] }), /Nothing yet/);
-  assert.match(WAKE_RULE, /nothing is sent/);
+  assert.match(WAKE_RULE, /woke the orchestrator/); assert.match(WAKE_RULE, /merged by someone other than you/); assert.doesNotMatch(WAKE_RULE, /nothing is sent|written down/);
 });
 
 test('worktrees: owner hue, what each still holds, the standing one marked', () => {
