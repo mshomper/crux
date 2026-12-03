@@ -33,6 +33,14 @@ const OTHERS_MAX = 100;   // other branches listed
 const GRAPH_PAGE = 100, SEARCH_MAX = 100, SEARCH_LEN = 80, SKIP_MAX = 20000;   // commits per page of the graph; most search hits shown; longest search; deepest page
 const refsKey = refs => createHash('sha1').update(refs.join('\n')).digest('hex').slice(0, 12);   // names the set of branches the graph was read from
 const LOG_FORMAT ='%H%x00%P%x00%an%x00%at%x00%s%x00%D';
+const KEEP_PENDING = 50;
+const WAKES = new Set(['ci_failed_main', 'ci_failed_pr', 'push_to_main_outside', 'force_push_worker_branch', 'pr_closed_outside']);
+// A held wake read back from git-seen.json: only the fixed fields, each through its plain-name check; anything else is dropped.
+const restoreWake = r => {
+  if (!r || typeof r !== 'object' || typeof r.key !== 'string' || r.key.length > 200 || !WAKES.has(r.wouldWake)) return null;
+  return { key: r.key, kind: ['push', 'force_push', 'ci_failed', 'pr_merged', 'pr_closed'].includes(r.kind) ? r.kind : null, ref: plainBranch(r.ref), pr: Number.isInteger(r.pr) ? r.pr : null,
+    actor: r.actor == null ? null : plainLogin(r.actor) || 'unknown', sha: short(r.sha), run: Number.isInteger(r.run) ? r.run : null, url: runUrl(r.url), wouldWake: r.wouldWake };
+};
 const KEEP_KEYS = 4000, KEEP_HUBMADE = 200, HUBMADE_MS = 14 * 24 * 3600e3, FEED_SHOWN = 100;
 
 // ---------- small pure helpers ----------
@@ -206,7 +214,7 @@ export function wakeMessage(events) {
   const lines = [];
   for (const e of events) {
     if (e.wouldWake === 'ci_failed_main' || e.wouldWake === 'ci_failed_pr') {
-      const parts = [e.pr ? `PR #${e.pr}` : 'main', e.ref && e.pr ? `branch ${e.ref}` : null, e.check ? `check ${e.check}` : null, e.run ? `run ${e.run}${e.url ? ` (${e.url})` : ''}` : null].filter(Boolean);
+      const parts = [e.pr ? `PR #${e.pr}` : 'main', e.ref && e.pr ? `branch ${e.ref}` : null, e.run ? `run ${e.run}${e.url ? ` (${e.url})` : ''}` : null].filter(Boolean);
       lines.push(`- CI failed: ${parts.join(', ')}`);
     } else if (e.wouldWake === 'push_to_main_outside') lines.push(`- Push to main from outside the hub: by ${e.actor}, ${e.sha ? `now at ${e.sha}` : 'sha not read'}`);
     else if (e.wouldWake === 'force_push_worker_branch') lines.push(`- Force push to a worker's branch ${e.ref}: by ${e.actor}${e.sha ? `, now at ${e.sha}` : ''}`);
@@ -230,7 +238,12 @@ export class GitWatch {
     this.baseline = !saved || typeof saved !== 'object' || !Array.isArray(saved.seen);
     this.seen = new Set(this.baseline ? [] : saved.seen);
     this.sent = new Set(!this.baseline && Array.isArray(saved.sent) ? saved.sent : []);
-    this.pending = new Map();   // would-wake events held back (paused), tried again each poll
+    // Would-wake events held back (paused, or a send that failed), tried again each poll. Their keys are already in `seen`, so the held
+    // events themselves are saved in git-seen.json (fixed fields, read back through the same plain-name checks) and survive a restart.
+    this.pending = new Map();
+    if (!this.baseline && Array.isArray(saved.pending)) for (const r of saved.pending) { const e = restoreWake(r); if (e && !this.sent.has(e.key)) this.pending.set(e.key, e); }
+    // Matt's GitHub login, the last good one: a merge cannot be told from his own until it is known.
+    this.lastLogin = !this.baseline ? plainLogin(saved.login) || null : null;
     this.state = { project: name, checkedAt: null, reachedAt: null, errors: [], gh: { available: null, signedIn: null, login: null }, main: null, worktrees: [], prs: [], runs: [], graph: [] };
     this.polling = null; this.lastPollAt = 0; this.refs = null; this.timer = null; this.ghCmd = null;
     this.running = false; this.failures = 0;   // polls in a row that reached neither git nor GitHub
@@ -386,6 +399,7 @@ export class GitWatch {
     if (!local) {
       const login = await tryStep('gh user', async () => { const l = plainLogin((await this.gh(['api', 'user', '--jq', '.login'])).trim()); st.gh.signedIn = true; reached = true; return l; }, st.gh.login);
       st.gh.login = login || null;
+      if (st.gh.login) this.lastLogin = st.gh.login;
       // Neither the fetch nor `gh` got through: nothing is reachable, so the other GitHub calls are skipped (each would only wait out its
       // timeout) and the next poll is later (see nextDelay).
       // GitHub answering "rate limit" or "sign in" counts like not being reached: back off, and skip the other calls.
@@ -437,7 +451,7 @@ export class GitWatch {
       this.announce();
       return this.view();
     }
-    const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login });
+    const events = classify({ activity, runs, closed, prs }, { hubMade: this.hubMade, workerBranches, login: st.gh.login || this.lastLogin });
     Object.assign(st, { checkedAt: this.now(), errors, main, worktrees, prs, runs, graph, ...(reached || fetched ? { reachedAt: this.now() } : {}), fetched });
     // A first look counts as done only when the activity, the runs and the closed PRs were all really read: a poll made offline
     // cannot be the baseline, or a later poll would file all the old events as news.
@@ -498,6 +512,8 @@ export class GitWatch {
     for (const e of todo.values()) if (!events.includes(e) && e.recheck?.()) { e.hubMade = true; e.wouldWake = null; }
     for (const e of todo.values()) {
       if (this.seen.has(e.key)) continue;
+      // Without Matt's login a merge cannot be told from his own: it waits (not filed, not seen) until the login is known.
+      if (!baseline && e.kind === 'pr_merged' && !e.hubMade && !(this.state.gh.login || this.lastLogin)) continue;
       // A push or merge that does not match one of the hub's own yet waits one more poll: the agent's tool result may be only seconds
       // behind GitHub, and the hub's own merge must never be filed as outside.
       if (!baseline && !e.hubMade && HOLD_KINDS.has(e.kind) && !this.held1.has(e.key)) { this.held1.set(e.key, e); continue; }
@@ -530,7 +546,8 @@ export class GitWatch {
     if (!this.seen.size) return;   // never an empty list as a good file
     const cap = s => [...s].slice(-KEEP_KEYS);
     this.seen = new Set(cap(this.seen)); this.sent = new Set(cap(this.sent));
-    try { this.seenJson?.update(() => ({ version: 1, seen: [...this.seen], sent: [...this.sent] }), { space: 0 }); } catch { }   // damaged: kept in memory, shown on the page
+    const pending = [...this.pending.values()].filter(e => !this.sent.has(e.key)).slice(-KEEP_PENDING).map(e => ({ key: e.key, kind: e.kind, ref: e.ref, pr: e.pr, actor: e.actor, sha: e.sha, run: e.run, url: e.url || null, wouldWake: e.wouldWake }));
+    try { this.seenJson?.update(() => ({ version: 1, seen: [...this.seen], sent: [...this.sent], pending, login: this.lastLogin || null }), { space: 0 }); } catch { }   // damaged: kept in memory, shown on the page
   }
 
   // An agent's push or merge, seen on its tool result (hub.onToolResult). read(...) reads the pushed sha now.

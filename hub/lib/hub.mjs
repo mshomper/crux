@@ -320,8 +320,11 @@ export class Hub {
   // hub message, starting one if none is running; the orchestrator thread gets one notice line saying so.
   gitWake(p, text, events = []) {
     this.ensureOrchestrator(p).send(text);
-    const lines = String(text).split('\n').slice(1).map(l => l.replace(/^- /, ''));
-    this.notice(p, 'orchestrator', `GitHub: ${events.length} event${events.length === 1 ? '' : 's'} sent to the orchestrator: ${lines.join('; ')}`);
+    // The notice is its own step: if it fails, the wake was still sent, so nothing throws and the watch never sends it again.
+    try {
+      const lines = String(text).split('\n').slice(1).map(l => l.replace(/^- /, ''));
+      this.notice(p, 'orchestrator', `GitHub: ${events.length} event${events.length === 1 ? '' : 's'} sent to the orchestrator: ${lines.join('; ')}`);
+    } catch { }
   }
   // looking: true for the page's own reads: someone has the panel open, so this project's GitHub polls run at the fast rate.
   gitView(name, looking = false) {

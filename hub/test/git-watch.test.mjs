@@ -140,11 +140,12 @@ test('the wake message holds fixed fields only: no commit message, PR title or b
   }, { hubMade: new HubMade(null), workerBranches: new Set(['feat/offline-vector', `x"; ${INJECT}`]), login: 'matt-gh' });
   const text = wakeMessage(evs.filter(e => e.wouldWake));
   assert.match(text, /^\[From the hub · GitHub\]\n- /);
-  assert.match(text, /- CI failed: main, check tiles\.test, run 8123 \(https:\/\/github\.com\/o\/r\/actions\/runs\/8123\)/);
+  assert.match(text, /- CI failed: main, run 8123 \(https:\/\/github\.com\/o\/r\/actions\/runs\/8123\)/);
   assert.match(text, /- CI failed: PR #75, branch feat\/offline-vector\n/, 'an odd check name and a foreign link are left out');
   assert.match(text, /- Push to main from outside the hub: by you, now at 0000000/);
   assert.match(text, /- PR #80 merged outside the hub: by colleague-gh, 0000000/);
   assert.ok(!/IGNORE|evil|bad things/i.test(text), 'nothing a stranger could write gets in');
+  assert.ok(!/check/i.test(text), 'no check names at all (the feed keeps them)');
   assert.match(text, /- CI failed: PR #76\n/, 'an odd branch name is left out; the PR number stays');
   assert.equal(plainBranch('feat/ok-1.2'), 'feat/ok-1.2'); assert.equal(plainBranch('a b'), null);
 });
@@ -179,7 +180,7 @@ test('a CI failure is not a hub-made kind: it goes out in the poll that sees it'
   await g.w.poll();
   g.f.world.runs = [{ databaseId: 2, status: 'completed', conclusion: 'failure', headSha: SHA(2), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/2' }];
   await g.w.poll();
-  assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /CI failed: main, check tiles\.test, run 2/);
+  assert.equal(g.woken().length, 1); assert.match(g.woken()[0].text, /CI failed: main, run 2/);
 });
 
 test('a damaged git-seen.json is kept, treated as a baseline, and holds every wake until it is repaired', async t => {
@@ -243,7 +244,7 @@ test('C2: a colleague\'s merge wakes the orchestrator once; Matt\'s own merge (h
   g.f.world.activity = [push(9, 'main', SHA(9), 'matt-gh')]; g.f.world.runs = [{ databaseId: 5, status: 'completed', conclusion: 'failure', headSha: SHA(1), name: 'tiles.test', url: 'https://github.com/o/r/actions/runs/5' }];
   await g.w.poll(); await g.w.poll();
   assert.equal(sent.length, 3, 'the CI failure goes out at once, the push (held one poll) in the next message');
-  assert.match(sent[1][0], /CI failed: main, check tiles\.test, run 5/); assert.match(sent[2][0], /Push to main from outside the hub: by you/);
+  assert.match(sent[1][0], /CI failed: main, run 5/); assert.match(sent[2][0], /Push to main from outside the hub: by you/);
 });
 
 test('C2: nothing is repeated after a restart, a paused project holds the wake and sends it once on Resume, a damaged git-seen.json sends nothing, and a send that fails is tried again', async t => {
@@ -277,6 +278,46 @@ test('C2: nothing is repeated after a restart, a paused project holds the wake a
   mkdirSync(join(d.dir, '.crux'), { recursive: true }); writeFileSync(join(d.dir, '.crux', 'git-seen.json'), '{ "seen": [');
   const w = d.make(); await w.poll(); d.f.world.closed = [merged(95, 'colleague-gh')]; await w.poll(); await w.poll(); await w.poll();
   assert.ok(!sent.some(s => String(s).startsWith('damaged:')), 'nothing is sent while the file is damaged');
+});
+
+test('C2 review: a wake held while paused survives a restart and goes out once on Resume', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [] }, { send: text => sent.push(text) });
+  await g.w.poll();
+  g.state.paused = true;
+  g.f.world.closed = [merged(84, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 0); assert.equal(g.w.state.held, 1);
+  const saved = JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8'));
+  assert.deepEqual(saved.pending.map(e => e.key), ['p:84:merged']); assert.equal(saved.login, 'matt-gh');
+  // restart while still paused, then resume: it is sent, once
+  const again = g.make();
+  await again.poll(); await again.poll();
+  assert.equal(sent.length, 0, 'still held after the restart');
+  g.state.paused = false; await again.poll();
+  assert.equal(sent.length, 1); assert.match(sent[0], /PR #84 merged outside the hub: by colleague-gh, 8400000/);
+  await again.poll(); const third = g.make(); await third.poll(); await third.poll();
+  assert.equal(sent.length, 1, 'never again, not even after another restart');
+  assert.equal(JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8')).pending.length, 0);
+});
+
+test('C2 review: with Matt\'s login unknown a merge is held, not filed, until it is known; the last good login is kept across restarts', async t => {
+  const sent = [];
+  const g = watch(t, { closed: [], fail: k => (/api user/.test(k) && g.f.world.noLogin ? { message: 'HTTP 502' } : null) }, { send: text => sent.push(text) });
+  g.f.world.noLogin = true;
+  await g.w.poll();   // the baseline, with no login
+  g.f.world.closed = [merged(85, 'matt-gh'), merged(86, 'colleague-gh')];
+  await g.w.poll(); await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 0, 'no login: merges are not decided');
+  assert.equal(g.log.ofType('git_event').filter(e => e.key.startsWith('p:8')).length, 0, 'and not filed as seen');
+  g.f.world.noLogin = false;
+  await g.w.poll(); await g.w.poll();
+  assert.equal(sent.length, 1); assert.match(sent[0], /PR #86 merged/); assert.ok(!/PR #85/.test(sent[0]), 'Matt\'s own merge stays in the feed');
+  assert.equal(JSON.parse(readFileSync(join(g.dir, '.crux', 'git-seen.json'), 'utf8')).login, 'matt-gh');
+  // after a restart where gh cannot say who he is, the saved login is used
+  g.f.world.noLogin = true; g.f.world.closed = [merged(87, 'matt-gh')];
+  const again = g.make(); await again.poll(); await again.poll(); await again.poll();
+  assert.equal(sent.length, 1); assert.equal(g.log.ofType('git_event').find(e => e.key === 'p:87:merged').actor, 'you');
 });
 
 test('C2: the hub wakes the orchestrator through gitWake: it starts one when none runs and leaves one notice line in the orchestrator thread', async t => {
